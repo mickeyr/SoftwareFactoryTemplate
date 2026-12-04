@@ -55,6 +55,23 @@ DOCKER_HUB_429 = ("unexpected status from HEAD request to https://registry-1.doc
                   "manifests/sha256:0123: 429 Too Many Requests")
 
 
+class RateLimitedTest(unittest.TestCase):
+    """Docker Hub's 429 is recognized by its host name, not a substring."""
+
+    def test_docker_hub_429_is_rate_limited(self):
+        self.assertTrue(gate.rate_limited(DOCKER_HUB_429))
+        self.assertTrue(gate.rate_limited("pull docker.io/library/postgres:16: 429 Too Many Requests"))
+        self.assertTrue(gate.rate_limited("toomanyrequests: You have reached your pull rate limit."))
+
+    def test_other_hosts_that_contain_docker_io_are_not(self):
+        for host in ["notdocker.io", "docker.io.example.com", "evil-docker.io", "docker.ioo"]:
+            with self.subTest(host=host):
+                self.assertFalse(gate.rate_limited(f"GET https://{host}/v2/x: 429 Too Many Requests"))
+
+    def test_429_without_docker_hub_is_not(self):
+        self.assertFalse(gate.rate_limited("GET https://api.example.com/x: 429 Too Many Requests"))
+
+
 class GateTestCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

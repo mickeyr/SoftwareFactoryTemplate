@@ -196,9 +196,14 @@ def ensure_docker():
     return info, [f"Started `dockerd`, but `docker info` still failed after {DOCKERD_WAIT}s; its log is `{DOCKERD_LOG}`."]
 
 
+# Docker Hub's host names (docker.io, registry-1.docker.io, ...) as a whole name, not part of a longer one
+# such as notdocker.io or docker.io.example.com.
+DOCKER_HUB_HOST = re.compile(r"(?<![\w.-])(?:[\w-]+\.)?docker\.io(?![\w.-])")
+
+
 def rate_limited(output):
     """Whether a run's output shows Docker Hub refusing a pull. `TooManyRequests` alone may be the project's own output."""
-    return any("toomanyrequests" in line or ("429 Too Many Requests" in line and "docker.io" in line)
+    return any("toomanyrequests" in line or ("429 Too Many Requests" in line and DOCKER_HUB_HOST.search(line))
                for line in output.splitlines())
 
 
