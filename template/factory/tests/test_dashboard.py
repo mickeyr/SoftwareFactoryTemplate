@@ -75,8 +75,8 @@ class DashboardTest(unittest.TestCase):
                     "TMPDIR": str(self.tmp), "FACTORY_STATE_BRANCH": BRANCH}
         self.addCleanup(self.run_dashboard, "stop")
 
-    def run_dashboard(self, *args, env=None):
-        return subprocess.run([sys.executable, str(self.factory / "bin" / "dashboard"), *args],
+    def run_dashboard(self, *args, env=None, python=sys.executable):
+        return subprocess.run([str(python), str(self.factory / "bin" / "dashboard"), *args],
                               env={**self.env, **(env or {})}, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=30)
 
@@ -90,13 +90,18 @@ class DashboardTest(unittest.TestCase):
         return result
 
     def sleeper(self):
-        proc = subprocess.Popen(["sleep", "60"])
+        """A process that has finished its exec: until then `ps` can print
+        another command line for it than the one it ends up with."""
+        proc = subprocess.Popen([sys.executable, "-c", "import time; print(flush=True); time.sleep(60)"],
+                                stdout=subprocess.PIPE)
 
         def end():
             proc.kill()
             proc.wait()
+            proc.stdout.close()
 
         self.addCleanup(end)
+        proc.stdout.readline()
         return proc
 
     def servers(self, port):
@@ -178,6 +183,21 @@ class DashboardTest(unittest.TestCase):
             self.assertFalse((self.jobs / f".dashboard-{port}.json").exists())
             self.assertTrue((self.jobs / f".dashboard-{port}.log").is_file())
         self.assertEqual([p for p in self.tmp.iterdir() if p.name.startswith("factory-live-")], [])
+
+    def test_stop_stops_a_dashboard_whose_command_line_changed_as_it_started(self):
+        """The interpreter is a script that waits before it execs Python, so a
+        server's command line is still the script's for a while after it starts."""
+        port = free_port()
+        python = self.outer / "python"
+        python.write_text(f"#!/bin/bash\nsleep 0.5\nexec -a \"$0\" '{sys.executable}' \"$@\"\n")
+        python.chmod(0o755)
+        result = self.run_dashboard("start", "local", "--port", str(port), python=python)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.run_dashboard("stop")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"stopped the local dashboard on port {port}", result.stdout)
+        self.assertFalse(connects(port))
+        self.assertEqual(self.servers(port), [])
 
     def test_stop_with_nothing_running(self):
         result = self.run_dashboard("stop")

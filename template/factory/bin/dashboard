@@ -152,7 +152,9 @@ def port_open(port):
 def start(kind, port):
     """Start one dashboard. The record is claimed before anything else, holding
     this start's own identity and `starting`, so a second start on the same
-    port at the same time finds it, starts nothing and deletes nothing."""
+    port at the same time finds it, starts nothing and deletes nothing. The
+    server's identity is read again once it answers: read straight after it is
+    started, its command line can still be the one from before its exec."""
     JOBS.mkdir(parents=True, exist_ok=True)
     path = record_path(port)
     mine = {"starting": True, "pid": os.getpid(), "port": port, "kind": kind, **(identity(os.getpid()) or {})}
@@ -183,18 +185,22 @@ def start(kind, port):
     with open(log, "wb") as out:
         proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                                 start_new_session=True)
-    record = {"pid": proc.pid, "port": port, "kind": kind, "log": str(log), **(identity(proc.pid) or {})}
+    record = {"pid": proc.pid, "port": port, "kind": kind, "log": str(log)}
     if kind == "remote":
         record["branch"] = os.environ.get("FACTORY_STATE_BRANCH", "")
-    replace(path, record)
+    early = {**record, **(identity(proc.pid) or {})}
+    replace(path, early)
     deadline = time.monotonic() + WAIT_SECONDS
     while proc.poll() is None and not port_open(port) and time.monotonic() < deadline:
         time.sleep(0.1)
-    if proc.poll() is None and "lstart" in record and port_open(port):
+    serving = proc.poll() is None and port_open(port) and identity(proc.pid)
+    if serving:
+        replace(path, {**record, **serving})
         print(f"started the {kind} dashboard: {describe(record)}; log {log}; `{STOP_TASK}` stops it")
         return 0
-    drop(path, record)
-    if proc.poll() is None and terminate(record):
+    drop(path, early)
+    if proc.poll() is None:
+        proc.terminate()
         try:
             proc.wait(timeout=WAIT_SECONDS)
         except subprocess.TimeoutExpired:
