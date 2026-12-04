@@ -103,12 +103,12 @@ class BoardProblemTest(unittest.TestCase):
         self.assertIsNone(job.board_problem({}, False))
         self.assertIsNone(job.board_problem({"enabled": False, "priorities": "nonsense"}, False))
 
-    def test_shipped_config_is_off(self):
-        config = json.loads((Path(job.__file__).resolve().parents[1] / "config.json").read_text())
-        self.assertIs(config["board"]["enabled"], False)
-        self.assertIsNone(job.board_problem({**config["board"], "enabled": True,
-                                             "github_project": PROJECT}, False))
-        self.assertIsNone(job.board_problem({**config["board"], "enabled": True}, True))
+    def test_template_defaults_are_valid_once_turned_on(self):
+        defaults = {"priorities": ["P0", "P1", "P2"], "deferred": [], "github_project": "",
+                    "fields": {"priority": "Priority", "sprint": "Iteration", "status": "Status"},
+                    "in_progress": "In progress", "label_prefix": "priority:"}
+        self.assertIsNone(job.board_problem({**defaults, "enabled": True, "github_project": PROJECT}, False))
+        self.assertIsNone(job.board_problem({**defaults, "enabled": True}, True))
 
     def test_good_github_and_gitea_boards(self):
         self.assertIsNone(job.board_problem(GITHUB_BOARD, False))

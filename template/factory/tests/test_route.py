@@ -5,7 +5,6 @@
 
 import importlib.machinery
 import importlib.util
-import json
 import unittest
 from pathlib import Path
 
@@ -13,7 +12,14 @@ FACTORY = Path(__file__).resolve().parents[1]
 _loader = importlib.machinery.SourceFileLoader("route", str(FACTORY / "bin" / "route"))
 route = importlib.util.module_from_spec(importlib.util.spec_from_loader("route", _loader))
 _loader.exec_module(route)
-CONFIG = json.loads((FACTORY / "config.json").read_text())
+# The template's routing, not the installed config.json's, which a project may change.
+CONFIG = {
+    "routing": {"low": {"code": "sonnet"}, "medium": {"code": "opus"}, "high": {"code": "opus"}},
+    "surface_reviewers": {"ui": {"ux": "opus", "ui": "opus"},
+                          "security": {"low": {"security": "opus"}, "medium": {"security": "opus"},
+                                       "high": {"security": "claude-mythos-5-2"}}},
+    "builder_models": {"low": "sonnet", "medium": "opus", "high": "opus"},
+}
 
 
 class AgentsForTest(unittest.TestCase):

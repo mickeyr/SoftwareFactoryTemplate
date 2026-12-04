@@ -32,9 +32,13 @@ job = importlib.util.module_from_spec(importlib.util.spec_from_loader("job", _lo
 _loader.exec_module(job)
 # The tests stub `gh`, so they run on GitHub whatever forge the project's config names; test_gitea covers Gitea.
 job.FORGE, job.GITEA, job.PAGE_SIZE = {"type": "github"}, False, 100
-# Copilot is off in the shipped config.json; these tests run with it on for medium and high risk, as a
-# project that turns it on would, with up to 2 fix rounds. CopilotConfigTest covers it off.
-job.COPILOT, job.COPILOT_RISKS = {"enabled": True, "fix_rounds": 2}, {"medium", "high"}
+# The tests are written for the template's own config.json values; pin the ones a project is told to
+# change, so they pass whatever base branch, concurrency, merge method or rounds it sets.
+job.CONFIG = {**job.CONFIG, "base_branch": "main", "concurrency": 3, "merge_method": "squash", "max_rounds": 3}
+job.BASE, job.CONCURRENCY = "main", 3
+# Most tests run with Copilot on for medium and high risk, with up to 2 fix rounds, and the board off,
+# whatever the project chose; CopilotOffTest covers Copilot off and test_board.py the board.
+job.COPILOT, job.COPILOT_RISKS, job.BOARD = {"enabled": True, "fix_rounds": 2}, {"medium", "high"}, {}
 
 URL ="https://github.com/o/r/issues/"
 NOT_FOUND = job.Refused("`gh api` failed: gh: Not Found (HTTP 404)")
@@ -2085,6 +2089,9 @@ loader = importlib.machinery.SourceFileLoader("job", path)
 job = importlib.util.module_from_spec(importlib.util.spec_from_loader("job", loader))
 loader.exec_module(job)
 job.FORGE, job.GITEA, job.PAGE_SIZE = {"type": "github"}, False, 100
+job.CONFIG = {**job.CONFIG, "base_branch": "main", "concurrency": 3, "merge_method": "squash", "max_rounds": 3}
+job.BASE, job.CONCURRENCY = "main", 3
+job.COPILOT, job.COPILOT_RISKS, job.BOARD = {}, set(), {}
 job.JOBS = jobs
 
 
@@ -2283,10 +2290,9 @@ class CopilotOffTest(MergeTest):
         super().setUp()
         replace(self, COPILOT={}, COPILOT_RISKS=job.copilot_risks({}, False))
 
-    def test_shipped_config_turns_copilot_off(self):
-        config = json.loads((Path(__file__).resolve().parents[1] / "config.json").read_text())
-        self.assertIs(config["copilot"]["enabled"], False)
-        self.assertEqual(job.copilot_risks(config["copilot"], False), set())
+    def test_off_means_no_risk_gets_a_review(self):
+        self.assertEqual(job.copilot_risks({"enabled": False}, False), set())
+        self.assertEqual(job.copilot_risks({}, False), set())
 
     def test_medium_risk_merges_without_a_copilot_review(self):
         self.merged_on_merge()
@@ -2341,7 +2347,7 @@ class LegacyCopilotKeysTest(unittest.TestCase):
         self.assertEqual(job.legacy_copilot_keys({"copilot_fix_rounds": 2, "copilot_review_timeout_minutes": 30,
                                                   "copilot": {}}),
                          ["copilot_fix_rounds", "copilot_review_timeout_minutes"])
-        self.assertEqual(job.legacy_copilot_keys(json.loads((JOB.parents[1] / "config.json").read_text())), [])
+        self.assertEqual(job.legacy_copilot_keys({"copilot": {"fix_rounds": 2}}), [])
 
     def test_job_refuses_to_start_with_them(self):
         with tempfile.TemporaryDirectory() as tmp:
