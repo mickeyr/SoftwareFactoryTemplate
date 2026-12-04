@@ -22,15 +22,15 @@ flowchart TD
     human -. "your feedback" .-> build
 ```
 
-| Step | What it does |
-|---|---|
-| **intake** | Decides whether the issue is worth building and at what scope, and rates its risk. Asks the author when it can't tell. |
-| **spec-writer** | Turns the issue into `spec.md` with testable acceptance criteria. |
-| **builder** | Implements the spec on its own branch and worktree, and opens a draft PR. |
-| **gate** | A script, not an agent: `factory/checks.sh`, protected paths, and the integration tests the branch touched. |
-| **reviewers** | Code review always; UX, UI and security reviews when the change calls for them. In parallel. |
-| **approver** | Merges the PR (after syncing with the base, the gate again and the PR's CI checks), or hands it to a person. |
-| **needs-human** | The PR is ready for review with a comment saying what to decide. Merge it, or tell the factory what to change. |
+| Step            | What it does                                                                                                           |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| **intake**      | Decides whether the issue is worth building and at what scope, and rates its risk. Asks the author when it can't tell. |
+| **spec-writer** | Turns the issue into `spec.md` with testable acceptance criteria.                                                      |
+| **builder**     | Implements the spec on its own branch and worktree, and opens a draft PR.                                              |
+| **gate**        | A script, not an agent: `factory/checks.sh`, protected paths, and the integration tests the branch touched.            |
+| **reviewers**   | Code review always; UX, UI and security reviews when the change calls for them. In parallel.                           |
+| **approver**    | Merges the PR (after syncing with the base, the gate again and the PR's CI checks), or hands it to a person.           |
+| **needs-human** | The PR is ready for review with a comment saying what to decide. Merge it, or tell the factory what to change.         |
 
 - **Agents judge, scripts decide.** Every step that can be checked by a program
   is one: routing, the gate, state changes and the merge are scripts, so an
@@ -125,7 +125,7 @@ cloud sets need GitHub.
 | `optional/cloud/`                          | Claude Code cloud environment: setup script, SessionStart hook, `factory/CLOUD.md` |
 | `optional/dependabot/`                     | Workflow that opens one `factory` issue per Dependabot PR                          |
 
-## What this adds to the original
+## What's Included
 
 - **Cloud sessions.** Every GitHub call is `gh api` on a REST path, because
   cloud sessions refuse GraphQL. Reviewers and the builder use the
