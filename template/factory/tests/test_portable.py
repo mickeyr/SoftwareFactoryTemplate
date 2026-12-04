@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bin"))
 import portable  # noqa: E402
@@ -92,6 +93,12 @@ class PortableTest(unittest.TestCase):
             time.sleep(0.05)
         self.assertFalse(self.alive(child))
 
+    @unittest.skipUnless(Path("/proc/self/stat").exists(), "needs Linux /proc")
+    def test_alive_treats_a_process_reaped_mid_check_as_gone(self):
+        never_a_pid = int(Path("/proc/sys/kernel/pid_max").read_text())
+        with mock.patch("os.kill"), mock.patch.object(Path, "exists", return_value=True):
+            self.assertFalse(self.alive(never_a_pid))
+
     @staticmethod
     def alive(pid):
         if portable.WINDOWS:
@@ -102,8 +109,13 @@ class PortableTest(unittest.TestCase):
         except ProcessLookupError:
             return False
         # A killed child stays a zombie until its parent is reaped; that still answers kill(pid, 0).
-        stat = Path(f"/proc/{pid}/stat")
-        return not (stat.exists() and stat.read_text().rsplit(")", 1)[1].split()[0] == "Z")
+        # The process can be reaped between kill() and the read; only a system with no /proc at all
+        # (macOS) has to take kill() at its word.
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+        except FileNotFoundError:
+            return not Path("/proc").is_dir()
+        return state != "Z"
 
     def test_bash_is_found(self):
         self.assertTrue(Path(portable.bash()).is_file())
