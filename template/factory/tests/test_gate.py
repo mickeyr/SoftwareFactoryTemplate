@@ -24,6 +24,9 @@ GATE = Path(__file__).resolve().parents[1] / "bin" / "gate"
 _loader = importlib.machinery.SourceFileLoader("gate", str(GATE))
 gate = importlib.util.module_from_spec(importlib.util.spec_from_loader("gate", _loader))
 _loader.exec_module(gate)
+# The tests are written for the template's own config.json values; pin the ones a project is told to
+# change, so they pass whatever base branch or protected paths it sets.
+gate.CONFIG = {**gate.CONFIG, "base_branch": "main", "protected_paths": ["factory/checks.sh", "factory/config.json"]}
 
 TEST_PATH = "tests/integration/test_fake.py"
 # Windows can't run a shebang script as `docker`, so the tests that need the fake daemon are Linux and macOS only.
@@ -53,6 +56,23 @@ PASSING = 'echo "4 passed"; exit 0'
 FOREIGN_LINE = "/x/.worktrees/other-job/src/A.cs(1,1): error"
 DOCKER_HUB_429 = ("unexpected status from HEAD request to https://registry-1.docker.io/v2/library/postgres/"
                   "manifests/sha256:0123: 429 Too Many Requests")
+
+
+class RateLimitedTest(unittest.TestCase):
+    """Docker Hub's 429 is recognized by its host name, not a substring."""
+
+    def test_docker_hub_429_is_rate_limited(self):
+        self.assertTrue(gate.rate_limited(DOCKER_HUB_429))
+        self.assertTrue(gate.rate_limited("pull docker.io/library/postgres:16: 429 Too Many Requests"))
+        self.assertTrue(gate.rate_limited("toomanyrequests: You have reached your pull rate limit."))
+
+    def test_other_hosts_that_contain_docker_io_are_not(self):
+        for host in ["notdocker.io", "docker.io.example.com", "evil-docker.io", "docker.ioo"]:
+            with self.subTest(host=host):
+                self.assertFalse(gate.rate_limited(f"GET https://{host}/v2/x: 429 Too Many Requests"))
+
+    def test_429_without_docker_hub_is_not(self):
+        self.assertFalse(gate.rate_limited("GET https://api.example.com/x: 429 Too Many Requests"))
 
 
 class GateTestCase(unittest.TestCase):

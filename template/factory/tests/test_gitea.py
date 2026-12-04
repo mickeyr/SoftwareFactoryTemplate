@@ -26,6 +26,10 @@ import gitea  # noqa: E402
 _loader = importlib.machinery.SourceFileLoader("factory_job_gitea", str(BIN / "job"))
 job = importlib.util.module_from_spec(importlib.util.spec_from_loader("factory_job_gitea", _loader))
 _loader.exec_module(job)
+# The tests are written for the template's own config.json values; pin the ones a project is told to
+# change, so they pass whatever base branch, concurrency, merge method or rounds it sets.
+job.CONFIG = {**job.CONFIG, "base_branch": "main", "concurrency": 3, "merge_method": "squash", "max_rounds": 3}
+job.BASE, job.CONCURRENCY = "main", 3
 
 REPO = "repos/o/r"
 

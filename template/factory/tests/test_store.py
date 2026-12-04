@@ -30,6 +30,10 @@ JOB = Path(__file__).resolve().parents[1] / "bin" / "job"
 _loader = importlib.machinery.SourceFileLoader("job", str(JOB))
 job = importlib.util.module_from_spec(importlib.util.spec_from_loader("job", _loader))
 _loader.exec_module(job)
+# The tests are written for the template's own config.json values; pin the ones a project is told to
+# change, so they pass whatever base branch, concurrency, merge method or rounds it sets.
+job.CONFIG = {**job.CONFIG, "base_branch": "main", "concurrency": 3, "merge_method": "squash", "max_rounds": 3}
+job.BASE, job.CONCURRENCY = "main", 3
 store = job.store
 STORE = JOB.parent / "store"
 store_git = store.git  # the real one, before any test replaces it
