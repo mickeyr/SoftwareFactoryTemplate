@@ -31,6 +31,10 @@ job = importlib.util.module_from_spec(importlib.util.spec_from_loader("job", _lo
 _loader.exec_module(job)
 # The tests stub `gh`, so they run on GitHub whatever forge the project's config names; test_gitea covers Gitea.
 job.FORGE, job.GITEA, job.PAGE_SIZE = {"type": "github"}, False, 100
+# The tests are written for the template's own config.json values; pin the ones a project is told to
+# change, so they pass whatever base branch, concurrency, merge method or rounds it sets.
+job.CONFIG = {**job.CONFIG, "base_branch": "main", "concurrency": 3, "merge_method": "squash", "max_rounds": 3}
+job.BASE, job.CONCURRENCY = "main", 3
 
 URL = "https://github.com/o/r/issues/"
 NOT_FOUND = job.Refused("`gh api` failed: gh: Not Found (HTTP 404)")
@@ -1809,6 +1813,8 @@ loader = importlib.machinery.SourceFileLoader("job", path)
 job = importlib.util.module_from_spec(importlib.util.spec_from_loader("job", loader))
 loader.exec_module(job)
 job.FORGE, job.GITEA, job.PAGE_SIZE = {"type": "github"}, False, 100
+job.CONFIG = {**job.CONFIG, "base_branch": "main", "concurrency": 3, "merge_method": "squash", "max_rounds": 3}
+job.BASE, job.CONCURRENCY = "main", 3
 job.JOBS = jobs
 
 

@@ -24,6 +24,9 @@ GATE = Path(__file__).resolve().parents[1] / "bin" / "gate"
 _loader = importlib.machinery.SourceFileLoader("gate", str(GATE))
 gate = importlib.util.module_from_spec(importlib.util.spec_from_loader("gate", _loader))
 _loader.exec_module(gate)
+# The tests are written for the template's own config.json values; pin the ones a project is told to
+# change, so they pass whatever base branch or protected paths it sets.
+gate.CONFIG = {**gate.CONFIG, "base_branch": "main", "protected_paths": ["factory/checks.sh", "factory/config.json"]}
 
 TEST_PATH = "tests/integration/test_fake.py"
 # Windows can't run a shebang script as `docker`, so the tests that need the fake daemon are Linux and macOS only.
