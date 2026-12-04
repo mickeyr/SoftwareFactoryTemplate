@@ -36,6 +36,13 @@ dockerd itself, logging to factory/jobs/dockerd.log, and leaves it running. On
 any machine, an integration run that failed because Docker Hub refused an image
 pull with its rate limit is run again, up to RATE_LIMIT_ATTEMPTS times in all.
 
+With config.json `inline_comments` true, the gate (but not --merge or --update)
+also fails when the branch adds or changes an inline comment in C#, Terraform,
+Python, a Dockerfile, YAML or shell, as factory/bin/inline-comments finds them,
+listing each as `path:line: text` under `## Inline comments` in checks.md,
+together with the covered files it could not scan, which don't fail it. It runs
+after checks.sh passes, before the integration tests.
+
 Several jobs build at once. Every mode fails when the output of checks.sh or
 of the integration command names another job's worktree (a `.worktrees/<name>` path other
 than the job's own), even when they exited 0: a shared build daemon or cache
@@ -43,6 +50,8 @@ served the wrong checkout. Turn such daemons off in checks.sh itself.
 """
 
 import fnmatch
+import importlib.machinery
+import importlib.util
 import json
 import os
 import platform
@@ -57,11 +66,17 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import portable  # noqa: E402
 
+_loader = importlib.machinery.SourceFileLoader("inline_comments",
+                                               str(Path(__file__).resolve().parent / "inline-comments"))
+inline = importlib.util.module_from_spec(importlib.util.spec_from_loader("inline_comments", _loader))
+_loader.exec_module(inline)
+
 REPO = Path(__file__).resolve().parents[2]
 FACTORY = REPO / "factory"
 CONFIG = json.loads((FACTORY / "config.json").read_text())
 CHECKS = FACTORY / "checks.sh"
 TAIL = 80
+INLINE_COMMENTS = CONFIG.get("inline_comments", False)
 INTEGRATION_CONFIG = CONFIG.get("integration", {})
 INTEGRATION_PATHS = INTEGRATION_CONFIG.get("paths", [])
 INTEGRATION_COMMAND = INTEGRATION_CONFIG.get("command", [])
@@ -315,6 +330,22 @@ def integration(worktree, job_id, log_path):
     return ok, f"integration tests {verdict} in {seconds}s", report
 
 
+def inline_check(worktree):
+    """Inline comments on lines the branch adds or changes. Returns (ok, one-line result, report lines)."""
+    try:
+        comments, unchecked = inline.inline_comments(worktree, f"origin/{CONFIG['base_branch']}")
+    except inline.GitError as e:
+        return False, "inline comment check failed: could not list the changed lines", [f"Failed: {e}."]
+    report = ["\n".join([f"On changed lines: {len(comments)}"]
+                        + [f"- `{path}:{line}: {text}`" for path, line, text in comments])]
+    if unchecked:
+        report.append("\n".join([f"Not checked, for the reviewer: {len(unchecked)}"]
+                                + [f"- `{path}`: {reason}" for path, reason in unchecked]))
+    if comments:
+        return False, f"inline comment check failed ({len(comments)} on changed lines)", report
+    return True, "inline comment check passed", report
+
+
 def gate(job_id, mode):
     job = load_job(job_id)
     worktree = job["worktree"]
@@ -327,6 +358,8 @@ def gate(job_id, mode):
     protected = protected_changes(worktree)
     code, log, seconds = run_checks(worktree)
     foreign = foreign_worktrees(worktree, log)
+    comments = INLINE_COMMENTS and mode == "gate" and code == 0 and not foreign
+    ic_ok, ic_result, ic_report = inline_check(worktree) if comments else (True, None, [])
     if foreign:
         it_ok, it_result, it_report = (False, "integration tests skipped",
                                        ["Skipped: checks.sh output named another job's worktree."])
@@ -335,7 +368,7 @@ def gate(job_id, mode):
         it_ok, it_result, it_report = integration(worktree, job_id, log_path)
     else:
         it_ok, it_result, it_report = False, "integration tests skipped", ["Skipped: checks.sh failed."]
-    verdict = "PASS" if code == 0 and not foreign and not protected and it_ok else "FAIL"
+    verdict = "PASS" if code == 0 and not foreign and not protected and ic_ok and it_ok else "FAIL"
     foreign_names = ", ".join(f".worktrees/{name}" for name, _ in foreign)
     (round_dir / f"{name}.log").write_text(log, newline="\n")
     tail = "\n".join(log.rstrip().splitlines()[-TAIL:])
@@ -343,6 +376,7 @@ def gate(job_id, mode):
         f"checks.sh {'passed' if code == 0 else f'failed with exit {code}'} in {seconds}s",
         f"Protected paths: {'changed: ' + ', '.join(protected) if protected else 'none changed'}",
         f"Foreign worktrees: {foreign_names if foreign else 'none'} named in checks.sh output",
+        *([f"Inline comments: {ic_result}"] if comments else []),
         f"Integration: {it_result}",
         f"Commit {commit[:7]}{commit_note}",
     ]
@@ -354,9 +388,11 @@ def gate(job_id, mode):
         + "\n\n## Foreign worktrees\n"
         + ("\n".join(foreign_lines(foreign)) if foreign else "None named.")
         + f"\n\n## checks.sh\nExit {code} in {seconds}s. Last {TAIL} lines of {name}.log:\n\n```\n{tail}\n```\n"
+        + ("\n## Inline comments\n" + "\n\n".join(ic_report) + "\n" if comments else "")
         + "\n## Integration tests\n" + "\n\n".join(it_report) + "\n",
         newline="\n")
-    print(f"GATE: {verdict} ({job_id} round {job['round']}, checks.sh exit {code} in {seconds}s, {it_result}"
+    print(f"GATE: {verdict} ({job_id} round {job['round']}, checks.sh exit {code} in {seconds}s, "
+          + (f"{ic_result}, " if comments else "") + f"{it_result}"
           + (f", protected paths changed: {', '.join(protected)}" if protected else "")
           + (f", checks.sh output named another job's worktree: {foreign_names}" if foreign else "") + ")")
     sys.exit(0 if verdict == "PASS" else 1)

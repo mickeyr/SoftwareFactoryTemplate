@@ -27,7 +27,7 @@ Stop and tell the user if any of these fail:
     `curl -fsS -H "Authorization: token $GITEA_TOKEN" <url>/api/v1/user`,
     where `<url>` is the address people open in a browser.
 - Its default branch exists on `origin` (`git ls-remote --symref origin HEAD`).
-- `claude --version` is 2.1.257 or later (the intake agent runs on Fable).
+- `claude --version` is 2.1.257 or later.
 - `python3 --version` is 3.10 or later. The scripts use only the standard
   library.
 - On Windows: Git for Windows is installed (`bash --version` answers in the
@@ -36,15 +36,32 @@ Stop and tell the user if any of these fail:
   python.org install has only `python.exe`: have the user install Python from
   the Microsoft Store, or copy `python.exe` to `python3.exe` beside it.
 
-## 1. Copy
+## 1. Ask, then copy
 
-Ask the user about the two optional sets if they haven't said:
+Ask the user, in one message, about each of these they haven't already
+answered. Each is off unless they say yes; say so, so "no answer" is a choice.
 
-- **cloud**: they want to run the factory in Claude Code cloud sessions.
-- **dependabot**: the repo uses Dependabot and they want its PRs built by the
-  factory.
+- **cloud** (a set of files): they want to run the factory in Claude Code
+  cloud sessions. GitHub only.
+- **dependabot** (a set of files): the repo uses Dependabot and they want its
+  PRs built by the factory. GitHub only.
+- **Copilot review**: GitHub Copilot reviews the PR of every medium- and
+  high-risk job, the reviewers check what it finds, and a medium-risk job
+  merges only after a clean Copilot review. GitHub only, and the repository
+  needs Copilot code review. Also ask how many times, if any, a later Copilot
+  review may send a job waiting on them back to the builder (default 0).
+- **Board**: priorities and sprints decide what the factory starts next. On
+  GitHub, ask for the address of the Projects project to use (it needs a
+  single-select priority field and an iteration field for sprints; a status
+  field is optional). On Gitea, priorities become labels and sprints
+  milestones. Ask which priorities they use, highest first (default `P0`,
+  `P1`, `P2`), and which of them, if any, the factory should never start.
+- **No inline comments**: the factory's code carries no inline comments, the
+  gate fails a branch that adds one in C#, Terraform, Python, a Dockerfile,
+  YAML or shell, and a Claude Code hook stops Claude writing them.
 
-Both sets need GitHub. On Gitea, skip them without asking.
+On Gitea, skip cloud, dependabot and Copilot without asking. Step 2 sets up
+each feature they chose.
 
 Copy each file below to the same path under the project root, unchanged,
 creating folders as needed. The source path is the set's folder plus the
@@ -72,11 +89,19 @@ factory/bin/job
 factory/bin/gate
 factory/bin/route
 factory/bin/store
+factory/bin/dashboard
+factory/bin/inline-comments
+factory/bin/inline-comments-hook
 factory/bin/portable.py
 factory/bin/gitea.py
 factory/tests/test_job.py
 factory/tests/test_gate.py
+factory/tests/test_route.py
+factory/tests/test_board.py
 factory/tests/test_store.py
+factory/tests/test_dashboard.py
+factory/tests/test_inline_comments.py
+factory/tests/test_inline_comments_hook.py
 factory/tests/test_portable.py
 factory/tests/test_gitea.py
 ```
@@ -100,7 +125,7 @@ From `<template>/optional/dependabot/` (dependabot only):
 .github/scripts/dependabot-issue-text.py
 ```
 
-Copy bytes, not retyped text: `factory/bin/job` is 1,700 lines and one changed
+Copy bytes, not retyped text: `factory/bin/job` is 2,200 lines and one changed
 character breaks it. Keep line endings as LF, on Windows too (the scripts
 start with `#!` lines, which a CRLF ending breaks). When the project has no
 `.gitattributes` rule that already keeps them LF, add one:
@@ -112,7 +137,8 @@ start with `#!` lines, which a CRLF ending breaks). When the project has no
 
 **Executable bit.** These run as commands: `factory/bin/job`,
 `factory/bin/gate`, `factory/bin/route`, `factory/bin/store`,
-`factory/checks.sh`, and with cloud `scripts/cloud/setup.sh` and
+`factory/bin/dashboard`, `factory/bin/inline-comments`,
+`factory/bin/inline-comments-hook`, `factory/checks.sh`, and with cloud `scripts/cloud/setup.sh` and
 `scripts/cloud/session-start.sh`. Mark them in git, which works on every
 platform and is what a later checkout on Linux or macOS gets:
 
@@ -234,8 +260,71 @@ project's CI config or docs and say they are unverified.
   special-cased tests instead. Add a path only when no job should ever change
   it. They are fnmatch patterns, so `*` also matches `/`.
 - `ports`: move `base` if the project already uses ports 5100–5199.
-- Leave `concurrency`, `max_rounds`, `routing`, `surface_reviewers` and
-  `prices_usd_per_mtok` as they are unless the user asks.
+- Leave `concurrency`, `max_rounds`, `routing`, `surface_reviewers`,
+  `builder_models` and `prices_usd_per_mtok` as they are unless the user
+  asks. `routing` picks the code reviewer's model by risk, `builder_models` the
+  builder's, and a `surface_reviewers` entry is either `{reviewer: model}` for
+  every risk or `{risk: {reviewer: model}}`, as the security reviewer's is.
+- `copilot`, `board` and `inline_comments`: set as below for each feature
+  the user chose in step 1, and leave the rest off.
+
+**Copilot review** (when chosen). Set `copilot.enabled` to `true` and
+`copilot.fix_rounds` to their answer. Leave `risks` (`medium`, `high`),
+`review_timeout_minutes` (30) and `effort` as they are unless they asked.
+Nothing here can confirm the repository has Copilot code review: tell the user
+in the hand-over to check that it is on for the repository (its settings, or
+the organization's Copilot policy), or every medium-risk job will wait on a
+review that never comes and then go to them.
+
+**Board** (when chosen). Set `board.enabled` to `true`, `board.priorities` to
+their priorities, highest first, and `board.deferred` to the ones never to
+start (`[]` for none).
+
+- On GitHub, set `board.github_project` to the project's address
+  (`https://github.com/orgs/<org>/projects/<n>` or
+  `https://github.com/users/<user>/projects/<n>`). The factory reads and
+  writes it through GitHub's REST API for projects, which needs `gh`'s token
+  to have the `project` scope. Check it, and read the fields:
+
+  ```bash
+  gh api <orgs|users>/<owner>/projectsV2/<n>/fields --jq '.[] | {name, data_type, options: [.options[]?.name.raw]}'
+  ```
+
+  When that refuses for lack of scope, ask the user to run
+  `gh auth refresh -h github.com -s project` themselves (it opens a browser),
+  then check again. Set `board.fields.priority` to the single-select field
+  whose options include every priority, `board.fields.sprint` to the
+  iteration field, and `board.fields.status` to the single-select status
+  field (or `""` for none), with `board.in_progress` set to its option for
+  work under way. When a field or an option is missing, show the user what the
+  project has and ask whether to add it on the project or change the
+  priorities; don't change the project unasked.
+- On Gitea, keep `board.label_prefix` (`priority:`) unless the repository
+  already uses another, and create one label per priority (see **Labels**).
+  A sprint is a milestone with a due date: list the open ones with
+  `curl -fsS -H "Authorization: token $GITEA_TOKEN" "<url>/api/v1/repos/<owner>/<repo>/milestones?state=open"`.
+  When there is none whose due date is today or later, ask the user how long a
+  sprint is and when the current one ends, and offer to create the milestones
+  (`POST .../milestones` with `{"title": "<name>", "due_on": "<date>T23:59:59Z"}`);
+  without one the factory ranks by priority alone.
+
+**No inline comments** (when chosen). Set `inline_comments` to `true`. Add the
+hook to `.claude/settings.json`, creating the file if there is none and merging
+into its `hooks` when there is (keep every hook already there, the cloud set's
+`SessionStart` one included):
+
+```json
+"hooks": {
+  "PostToolUse": [{"matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR\"/factory/bin/inline-comments-hook"}]}],
+  "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR\"/factory/bin/inline-comments-hook"}]}],
+  "Stop": [{"hooks": [{"type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR\"/factory/bin/inline-comments-hook"}]}],
+  "SubagentStop": [{"hooks": [{"type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR\"/factory/bin/inline-comments-hook"}]}]
+}
+```
+
+The rule then applies to everyone working in the repository with Claude Code,
+not only the factory: say so in the hand-over. Add a line to `AGENTS.md`'s
+Software factory section saying inline comments are not added.
 
 **`AGENTS.md`** (or `CLAUDE.md`, whichever the project uses; create `AGENTS.md`
 if neither exists). Every agent reads it. Make sure it says:
@@ -257,7 +346,9 @@ intake → spec → build → gate → review → approve, one PR per issue. Sta
 `factory/checks.sh`, run by the gate (`factory/bin/gate <job-id>`), which then
 runs the integration tests for the branch's changed integration test files
 (`integration.paths` and `integration.command` in `factory/config.json`; one
-command for every platform, or one each for `linux`, `macos` and `windows`). Dashboard: `python3 -m http.server 8000 --bind 127.0.0.1 --directory factory`,
+command for every platform, or one each for `linux`, `macos` and `windows`). Dashboard: `factory/bin/dashboard start local`
+(Linux and macOS; it serves in the background, and `factory/bin/dashboard stop`
+stops it) or `python3 -m http.server 8000 --bind 127.0.0.1 --directory factory`,
 then open http://127.0.0.1:8000/dashboard.html. Tests of the factory itself:
 `python3 -m unittest discover -s factory/tests`.
 
@@ -271,7 +362,8 @@ Code cloud sessions refuse GraphQL, and the REST API with `GITEA_TOKEN` for
 Gitea. With
 `FACTORY_STATE_BRANCH=factory-state` set, every save also publishes the job's
 `job.json` and `*.md` files to that branch; follow a factory running elsewhere
-with `FACTORY_STATE_BRANCH=factory-state factory/bin/store serve` and
+with `FACTORY_STATE_BRANCH=factory-state factory/bin/dashboard start remote`
+(or `factory/bin/store serve` in a terminal of its own) and
 http://127.0.0.1:8001/dashboard.html.
 ```
 
@@ -282,7 +374,9 @@ for each, and a fourth: `factory:completed`, colour `#0E8A16`, "Closed as
 completed: what depends on it may start". Gitea records no reason when an
 issue is closed, so the factory adds this label when an issue's PR merges, and
 counts a closed issue as done only when it has it; a person adds it by hand to
-an issue they closed as done. On GitHub:
+an issue they closed as done. With the board on Gitea, also create one label
+per priority, named `<label_prefix><priority>` (`priority:P0` and so on), in
+one colour per priority. On GitHub:
 
 ```bash
 gh label create factory --color 5319E7 --description "Build this with the software factory"
@@ -311,11 +405,16 @@ pin its action the way the repo's other workflows do. The workflow needs
    When `integration.command` is set, the hand run from step 2 passed on this
    machine, and every pattern in `integration.paths` matches at least one file
    (`git ls-files` shows them).
-4. `factory/bin/job queue` runs without an error.
+4. `factory/bin/job queue` runs without an error. With the board on, it reads
+   the board too, and `factory/bin/job board` lists the open `factory` issues
+   with their priorities and the current sprint (`none` when no sprint covers
+   today).
 5. Each file in `.claude/agents/` has only these frontmatter keys: `name`,
    `description`, `tools`, `model`, and `hooks` on the builder. Claude Code
    ignores unknown keys without a warning, so a typo silently changes behaviour.
-6. `python3 -m json.tool factory/config.json` succeeds.
+6. `python3 -m json.tool factory/config.json` succeeds, and `factory/bin/job`
+   starts (`factory/bin/job summary` prints a total): it refuses a `copilot`
+   or `board` setting it can't use, naming it.
 7. `git check-ignore factory/jobs/x .worktrees/x` prints both paths, and
    `git status --porcelain --untracked-files=all` lists every copied file (the
    skill, the agents and `factory/`, `factory/bin/` included) as committable.
@@ -334,11 +433,22 @@ Then tell the user, in a few lines:
 - Every job ends as a PR. The approver merges what it approves; the rest wait
   labeled `factory:needs-human`. Approve one by merging it on GitHub, or tell
   the factory what to change with `/factory <anything>`.
-- Intake runs on Fable, once per issue. Depending on their plan, Fable can
-  bill to usage credits rather than the plan's included usage.
+- Models follow risk: the builder runs on Sonnet for low-risk jobs and Opus
+  otherwise, and the security reviewer runs on Mythos (`claude-mythos-5-2`)
+  for high-risk jobs. Where the session can't run Mythos, the orchestrator
+  substitutes Fable; set `surface_reviewers.security.high` in
+  `factory/config.json` to choose another model.
+- A high-risk job never merges on its own: it always ends with a person.
 - To start carefully, set `concurrency` to 1 in `factory/config.json` and read
   every PR until they trust it.
 - With `--cloud`: follow `factory/CLOUD.md` to create the environment.
+- Each feature from step 1, on or off, and for each one on, what is left for
+  them: Copilot code review switched on for the repository; for the board,
+  the `project` scope if they still have to grant it, and that `/factory run`
+  starts the current sprint first and moves unfinished work out of ended
+  sprints; for no inline comments, that the hook applies to their own Claude
+  Code sessions in the repository too. A feature left off can be turned on
+  later in `factory/config.json`, set up as step 2 describes.
 
 End with a section headed **Integration tests**, so the user knows what the
 gate will and won't run:
@@ -373,11 +483,19 @@ factory/bin/job
 factory/bin/gate
 factory/bin/route
 factory/bin/store
+factory/bin/dashboard
+factory/bin/inline-comments
+factory/bin/inline-comments-hook
 factory/bin/portable.py
 factory/bin/gitea.py
 factory/tests/test_job.py
 factory/tests/test_gate.py
+factory/tests/test_route.py
+factory/tests/test_board.py
 factory/tests/test_store.py
+factory/tests/test_dashboard.py
+factory/tests/test_inline_comments.py
+factory/tests/test_inline_comments_hook.py
 factory/tests/test_portable.py
 factory/tests/test_gitea.py
 ```
@@ -389,5 +507,12 @@ Leave what the project adapted: `.claude/agents/`, `factory/checks.sh` and
   parts the project adapted (the old `ADAPT:` spots). Show the user anything
   you aren't sure about.
 - Compare `factory/config.json` with the template's and add keys the template
-  has gained, with the template's defaults.
+  has gained, with the template's defaults, which leave every new feature off.
+  Older installs kept Copilot settings at the top level: move
+  `copilot_fix_rounds` and `copilot_review_timeout_minutes` into `copilot` as
+  `fix_rounds` and `review_timeout_minutes`, and set `copilot.enabled` to
+  `true` there, since such an install already used Copilot.
+- Ask the user about each feature from step 1 that the template has gained
+  since their install and that their config doesn't turn on yet, and set up
+  the ones they choose as step 2 describes.
 - Set the executable bits again (step 1), run step 3, and commit.

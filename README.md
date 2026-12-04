@@ -42,7 +42,7 @@ flowchart TD
   `max_rounds` (default 3) the job goes to a person instead of looping.
 - **A person is the fallback, never a step.** A job merges with nobody
   involved, or it stops at `needs-human` with the PR ready and a comment saying
-  what to decide.
+  what to decide. A high-risk job always stops there.
 - **One session runs every job**, `concurrency` at a time (default 3), each in
   its own git worktree and branch. All state is files in `factory/jobs/`, so
   when the session dies, `/factory run` picks every job back up.
@@ -74,14 +74,25 @@ copies the files, fills every `ADAPT:` placeholder (the project description,
 security hot spots, design system, users, testing rules, always-human areas),
 writes `factory/checks.sh`, sets up the integration tests and
 `factory/config.json`, creates the labels, verifies and commits. It asks
-whether you want the two optional sets:
+which of these you want; each is off unless you say yes:
 
-- **cloud**: run the factory in Claude Code cloud sessions.
-- **dependabot**: have the factory build Dependabot's PRs.
+- **cloud**: run the factory in Claude Code cloud sessions (GitHub).
+- **dependabot**: have the factory build Dependabot's PRs (GitHub).
+- **Copilot review**: Copilot reviews medium- and high-risk PRs, and a
+  medium-risk PR merges only on a clean review (GitHub, with Copilot code
+  review on the repository).
+- **Board**: work in sprint and priority order. On GitHub you give it a
+  Projects project and may need to grant `gh` the `project` scope; on Gitea
+  it creates priority labels and can create sprint milestones.
+- **No inline comments**: the gate fails code that adds them, and a hook
+  stops Claude Code writing them in the repository.
+
+It ends by telling you what is left for you to do for each one you chose.
 
 To upgrade an installed factory, say `Upgrade the software factory following
 /path/to/factory-template/INSTALL.md`. It replaces the engine (`factory/bin`,
-`factory/tests`, the dashboard, the skill) and keeps what the repo adapted.
+`factory/tests`, the dashboard, the skill), keeps what the repo adapted, and
+asks about features added since the install.
 
 ## Platforms
 
@@ -115,12 +126,14 @@ cloud sets need GitHub.
 | `template/.claude/agents/`                 | intake, spec-writer, builder, four reviewers, approver                             |
 | `template/factory/bin/job`                 | The only writer of job state; every GitHub or Gitea call                           |
 | `template/factory/bin/gate`                | The deterministic gate: `checks.sh`, protected paths, integration tests            |
-| `template/factory/bin/route`               | Risk and surfaces → models and reviewers                                           |
+| `template/factory/bin/route`               | Risk and surfaces → reviewers, their models and the builder's model                |
 | `template/factory/bin/store`               | Publishes job state to a branch; serves the remote dashboard                       |
+| `template/factory/bin/dashboard`           | Starts the local or remote dashboard in the background, and stops them             |
+| `template/factory/bin/inline-comments`     | Lists inline comments a branch adds; the gate's optional no-comments check         |
 | `template/factory/bin/portable.py`         | What differs between Linux, macOS and Windows                                      |
 | `template/factory/bin/gitea.py`            | Gitea and Forgejo, answered in the shape of GitHub's API                           |
 | `template/factory/checks.sh`               | Placeholder for the repo's checks                                                  |
-| `template/factory/config.json`             | Concurrency, rounds, labels, routing, prices                                       |
+| `template/factory/config.json`             | Concurrency, rounds, labels, models by risk, Copilot, board, prices                |
 | `template/factory/tests/`                  | The factory's own tests (stdlib `unittest`)                                        |
 | `optional/cloud/`                          | Claude Code cloud environment: setup script, SessionStart hook, `factory/CLOUD.md` |
 | `optional/dependabot/`                     | Workflow that opens one `factory` issue per Dependabot PR                          |
@@ -157,7 +170,34 @@ cloud sets need GitHub.
   by risk.
 - **Merging.** `job merge` syncs with the base, re-runs the gate, waits for the
   commit's CI checks, and sends conflicts back to the builder. `job update`
-  brings a waiting branch up to date.
+  brings a waiting branch up to date; when that sends a job back to build, the
+  person it was waiting on is still asked again before it can merge.
+- **Risk decides the ending and the models.** Intake's risk is recorded when
+  it accepts the issue, so a later edit can't lower it, and an unreadable risk
+  counts as high. A high-risk job never merges on its own. The builder runs on
+  Sonnet for low risk and Opus otherwise, and the security reviewer on Mythos
+  for high risk (`builder_models` and `surface_reviewers` in
+  `factory/config.json`). Each round gets a fresh builder, so no agent re-reads
+  a long history.
+- **Copilot review (optional, GitHub).** With `copilot.enabled`, medium- and
+  high-risk PRs get a Copilot review each round that the reviewers verify, a
+  medium-risk PR merges only on a clean one, and `job copilot` can send later
+  Copilot comments back to the builder (`copilot.fix_rounds`).
+- **No inline comments (optional).** With `inline_comments` on, the gate fails
+  a branch that adds an inline comment in C#, Terraform, Python, a Dockerfile,
+  YAML or shell, and a Claude Code hook stops them being written.
+- **Board (optional).** With `board.enabled`, priorities and sprints decide
+  what starts next: the current sprint first, then the highest priority, and
+  never a deferred one. Intake rates each issue, and `job board` lists, sets
+  and rolls sprints. On GitHub it is a Projects project (priority, iteration
+  and status fields, through the REST API, not the GraphQL API that cloud
+  sessions refuse); on Gitea, priority labels and milestones.
+- **Costs.** `job summary` finds a job's cost in the subagent transcripts of
+  every Claude Code project folder, and says `unknown` when none is on the
+  machine.
+- **Dashboards in the background.** `factory/bin/dashboard start local` (or
+  `start remote`) keeps serving after the terminal closes; `stop` ends them
+  all. Linux and macOS.
 - **Job ids** are the issue number plus a title slug, so they never repeat
   between machines or sessions.
 - **Windows.** The scripts run on Linux, macOS and Windows, and the
@@ -166,7 +206,8 @@ cloud sets need GitHub.
   Forgejo instead of GitHub: set `forge` in `factory/config.json` and
   `GITEA_TOKEN` in the environment. The Dependabot and cloud sets stay
   GitHub only.
-- **Tests** for `job`, `gate`, `store`, `portable` and `gitea`.
+- **Tests** for `job`, `board`, `gate`, `route`, `store`, `dashboard`,
+  `inline-comments`, `portable` and `gitea`.
 
 ## Working on the template
 

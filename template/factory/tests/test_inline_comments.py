@@ -1,0 +1,558 @@
+"""Tests for factory/bin/inline-comments. Run from the repo root:
+
+  python3 -m unittest discover -s factory/tests -v
+
+Each test builds a throwaway git repo whose origin/main is the base and whose
+HEAD adds or changes C#, Terraform, Python or Dockerfiles, then lists the
+inline comments on changed lines. NOT_COMMENTS holds `//` only inside strings,
+char literals and one block comment, on lines that are all added.
+"""
+
+import importlib.machinery
+import importlib.util
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parents[1] / "bin" / "inline-comments"
+_loader = importlib.machinery.SourceFileLoader("inline_comments", str(SCRIPT))
+inline = importlib.util.module_from_spec(importlib.util.spec_from_loader("inline_comments", _loader))
+_loader.exec_module(inline)
+
+BASE = """namespace A;
+
+public class A
+{
+    // base comment
+    public int B()
+    {
+        return 1;
+    }
+}
+"""
+
+NOT_COMMENTS = '''namespace A;
+
+/// <summary>An XML doc comment.</summary>
+public class Strings
+{
+    private const string Regular = "http://example.com";
+    private const string Escaped = "quote \\" // still in the string";
+    private const string Verbatim = @"C:\\ // ""quoted"" //";
+    private const char Slash = '/';
+    private const char Quote = '"';
+    private readonly string _raw = """
+        SELECT 1 -- // not a comment
+        """;
+    private readonly string _single = """ raw // inline """;
+
+    public string Interpolated(string x) => $"{x}://{(x == "a" ? "//" : "b")}// done";
+
+    public string Multiline(string x) => $@"line one //
+        line two {x} //";
+
+    private const string TwoQuotes = @"""""" + "//";
+
+    /* block // comment
+       still // in it */
+    public int C() => 1;
+}
+'''
+
+
+class InlineCommentsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name) / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.commit({"src/A.cs": BASE})
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def git(self, *args):
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@t"}
+        subprocess.run(["git", "-c", "commit.gpgsign=false", *args], cwd=self.repo, env=env, check=True,
+                       capture_output=True)
+
+    def commit(self, files):
+        for path, text in files.items():
+            (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / path).write_text(text)
+            self.git("add", path)
+        self.git("commit", "-q", "--no-verify", "-m", "change")
+
+    def hits(self):
+        return inline.inline_comments(str(self.repo), "origin/main")[0]
+
+    def run_script(self, *args):
+        return subprocess.run([str(SCRIPT), *args], capture_output=True, text=True)
+
+    def test_comment_on_added_line_is_listed_and_untouched_one_is_not(self):
+        self.commit({"src/A.cs": BASE.replace("        return 1;", "        // added note\n        return 1;")})
+        self.assertEqual(self.hits(), [("src/A.cs", 8, "// added note")])
+
+    def test_comment_after_code_on_a_changed_line_is_listed(self):
+        self.commit({"src/A.cs": BASE.replace("return 1;", "return 2; // why two")})
+        self.assertEqual(self.hits(), [("src/A.cs", 8, "// why two")])
+
+    def test_xml_doc_strings_and_chars_are_not_comments_and_a_block_is_one(self):
+        self.commit({"src/Strings.cs": NOT_COMMENTS})
+        self.assertEqual(self.hits(), [("src/Strings.cs", 23, "/* block // comment")])
+
+    def test_verbatim_string_of_escaped_quotes_ends_where_it_should(self):
+        self.commit({"src/G.cs": 'namespace G;\n\npublic class G\n{\n    public string S = @""""""; // real\n}\n'})
+        self.assertEqual(self.hits(), [("src/G.cs", 5, "// real")])
+
+    def test_four_slashes_are_not_an_xml_doc_comment(self):
+        self.commit({"src/B.cs": "namespace B;\n//// four\n/// <summary>doc</summary>\npublic class B;\n"})
+        self.assertEqual(self.hits(), [("src/B.cs", 2, "//// four")])
+
+    def test_string_spanning_lines_is_tracked_from_outside_the_changed_lines(self):
+        text = 'namespace C;\n\npublic class C\n{\n    public string S = @"one\n// two\n";\n}\n'
+        self.commit({"src/C.cs": text})
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.commit({"src/C.cs": text.replace("// two", "// three")})
+        self.assertEqual(self.hits(), [])
+
+    def test_generated_files_are_not_scanned(self):
+        self.commit({
+            "src/Form.Designer.cs": "namespace D;\n// designer\n",
+            "src/form.designer.cs": "namespace D;\n// lower-case designer\n",
+            "src/Model.g.cs": "namespace D;\n// generated\n",
+            "src/Snapshot.cs": "// <auto-generated />\nnamespace D;\n// snapshot\n",
+        })
+        self.assertEqual(self.hits(), [])
+
+    def test_deleted_files_and_other_extensions_are_ignored(self):
+        self.git("rm", "-q", "src/A.cs")
+        self.commit({"src/notes.txt": "// not C#\n"})
+        self.assertEqual(self.hits(), [])
+
+    def test_paths_git_writes_with_a_tab_or_quoted_are_read(self):
+        paths = ["src/my file.cs", 'src/q"x.cs', "src/back\\slash.cs", "src/tab\tname.cs", "src/caf\u00e9.cs"]
+        self.commit({path: "namespace E;\n// note\n" for path in paths})
+        self.assertEqual(inline.changed_lines(str(self.repo), "origin/main"), {path: {1, 2} for path in paths})
+        self.assertEqual(self.hits(), sorted((path, 2, "// note") for path in paths))
+
+    def test_carriage_returns_and_form_feeds_do_not_shift_lines(self):
+        self.commit({"src/F.cs": "namespace F;\r\n\f\r\nclass F\r{\r\n    // crlf\r\n}\r\n"})
+        self.assertEqual(self.hits(), [("src/F.cs", 4, "// crlf")])
+
+    def test_unreadable_diff_header_is_an_error(self):
+        self.assertEqual(inline.new_path('+++ "b/q\\"x.cs"'), 'q"x.cs')
+        self.assertIsNone(inline.new_path("+++ /dev/null"))
+        with self.assertRaises(inline.GitError):
+            inline.new_path("+++ w/src/A.cs")
+
+    def test_exit_1_with_hits(self):
+        self.commit({"src/A.cs": BASE.replace("        return 1;", "        // added note\n        return 1;")})
+        res = self.run_script(str(self.repo), "origin/main")
+        self.assertEqual((res.returncode, res.stdout), (1, "src/A.cs:8: // added note\n"))
+
+    def test_exit_0_without_hits(self):
+        self.commit({"src/A.cs": BASE.replace("return 1;", "return 2;")})
+        res = self.run_script(str(self.repo), "origin/main")
+        self.assertEqual((res.returncode, res.stdout), (0, ""))
+
+    def test_exit_2_on_usage_or_git_error(self):
+        res = self.run_script(str(self.repo))
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("Usage: inline-comments <worktree> <base-ref>", res.stderr)
+        res = self.run_script(str(self.repo), "no-such-ref")
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("inline-comments: `git", res.stderr)
+        res = self.run_script(str(self.repo / "missing"), "origin/main")
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("could not run in", res.stderr)
+        self.assertNotIn("Traceback", res.stderr)
+
+    def test_block_comments_and_regions_on_the_branch_are_listed(self):
+        added = "        /* x */\n        #region A\n        // y\n        #endregion\n        return 1;"
+        self.commit({"src/A.cs": BASE.replace("        return 1;", added)})
+        res = self.run_script(str(self.repo), "origin/main")
+        self.assertEqual((res.returncode, res.stdout),
+                         (1, "src/A.cs:8: /* x */\nsrc/A.cs:9: #region A\nsrc/A.cs:10: // y\nsrc/A.cs:11: #endregion\n"))
+
+    def test_format_after_a_top_level_colon_in_an_interpolation_is_text(self):
+        lines = [
+            'var a = $"{d:yyyy//MM}";',
+            'var b = $"{d:yyyy/*MM}" + "*/";',
+            'var c = $@"{d,10:HH//mm}";',
+            'var e = $"{(x ? "//" : "b"):x}";',
+            'var f = $"{global::System.String.Concat("}", "//")}";',
+            'var g = $"{F(a: "}//")}";',
+            'var h = $"{m["k"]:N//2}";',
+            'var i = $"{new[] { 1 }.Length:D//}"; // real',
+        ]
+        text = "\n".join(lines) + "\n"
+        self.assertEqual(inline.file_comments("A.cs", text, set(range(1, 10))), ([("A.cs", 8, "// real")], None))
+        self.commit({"src/A.cs": BASE.replace("        return 1;", "\n".join(lines) + "\n        return 1;")})
+        res = self.run_script(str(self.repo), "origin/main")
+        self.assertEqual((res.returncode, res.stdout), (1, "src/A.cs:15: // real\n"))
+
+
+class RefusedCommentsTest(unittest.TestCase):
+    """refused_comments and worktree_changed_lines: uncommitted and untracked changes in the working tree."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name) / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.write("src/A.cs", BASE)
+        self.git("add", "src/A.cs")
+        self.git("commit", "-q", "--no-verify", "-m", "base")
+
+    def git(self, *args):
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@t"}
+        subprocess.run(["git", "-c", "commit.gpgsign=false", *args], cwd=self.repo, env=env, check=True,
+                       capture_output=True)
+
+    def write(self, path, text):
+        (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (self.repo / path).write_text(text)
+
+    def edit(self, old, new):
+        self.write("src/A.cs", BASE.replace(old, new))
+
+    def hits(self, paths=None):
+        return inline.refused_comments(str(self.repo), paths)
+
+    def test_single_line_block_comment_is_refused(self):
+        self.edit("        return 1;", "        /* why */\n        return 1;")
+        self.assertEqual(self.hits(), [("src/A.cs", 8, "/* why */")])
+
+    def test_multi_line_block_comment_is_refused_at_its_first_line(self):
+        self.edit("        return 1;", "        /** why\n         * more\n         */\n        return 1;")
+        self.assertEqual(self.hits(), [("src/A.cs", 8, "/** why")])
+
+    def test_block_opened_on_an_unchanged_line_and_extended_on_a_changed_one_is_refused(self):
+        text = BASE.replace("        return 1;", "        /* old\n           old */\n        return 1;")
+        self.write("src/A.cs", text)
+        self.git("commit", "-q", "--no-verify", "-am", "block")
+        self.write("src/A.cs", text.replace("           old */", "           new text */"))
+        self.assertEqual(self.hits(), [("src/A.cs", 9, "new text */")])
+
+    def test_unchanged_block_comment_is_not_refused(self):
+        text = BASE.replace("        return 1;", "        /* old */\n        return 1;")
+        self.write("src/A.cs", text)
+        self.git("commit", "-q", "--no-verify", "-am", "block")
+        self.write("src/A.cs", text.replace("return 1;", "return 2;"))
+        self.assertEqual(self.hits(), [])
+
+    def test_region_and_endregion_lines_are_refused(self):
+        self.edit("    public int B()", "    #region why\n    public int B()")
+        self.write("src/A.cs", (self.repo / "src/A.cs").read_text().replace("    }\n}", "    }\n    #endregion\n}"))
+        self.assertEqual(self.hits(), [("src/A.cs", 6, "#region why"), ("src/A.cs", 11, "#endregion")])
+
+    def test_region_inside_a_string_is_not_refused(self):
+        self.edit("return 1;", 'return @"\n#region x\n".Length;')
+        self.assertEqual(self.hits(), [])
+
+    def test_staged_and_unstaged_changes_are_refused(self):
+        self.edit("        return 1;", "        // staged\n        return 1;")
+        self.git("add", "src/A.cs")
+        self.write("src/A.cs", (self.repo / "src/A.cs").read_text().replace("return 1;", "return 2; // unstaged"))
+        self.assertEqual(self.hits(), [("src/A.cs", 8, "// staged"), ("src/A.cs", 9, "// unstaged")])
+        self.assertEqual(inline.worktree_changed_lines(str(self.repo)), {"src/A.cs": {8, 9}})
+
+    def test_staged_copy_is_checked_when_asked(self):
+        self.edit("        return 1;", "        // staged\n        return 1;")
+        self.git("add", "src/A.cs")
+        self.edit("return 1;", "return 2;")
+        self.write("src/New.cs", "namespace N;\n// untracked\n")
+        self.assertEqual(self.hits(), [("src/New.cs", 2, "// untracked")])
+        self.assertEqual(inline.staged_changed_lines(str(self.repo)), {"src/A.cs": {8}})
+        self.assertEqual(inline.refused_comments(str(self.repo), staged=True), [("src/A.cs", 8, "// staged")])
+        self.assertEqual(inline.refused_comments(str(self.repo), {"src/New.cs"}, staged=True), [])
+
+    def test_staged_new_file_with_a_hostile_name_is_read_from_the_index(self):
+        name = "1:a b'\"$(touch pwned);x.cs"
+        self.write(name, "namespace W;\n// staged\n")
+        self.git("add", name)
+        self.write(name, "namespace W;\n")
+        self.assertEqual(inline.refused_comments(str(self.repo), staged=True), [(name, 2, "// staged")])
+        self.assertEqual(self.hits(), [])
+        self.assertEqual(list(Path(self.tmp.name).rglob("pwned")), [])
+
+    def test_untracked_files_are_covered_in_full_and_ignored_ones_are_not(self):
+        self.write(".gitignore", "bin/\n")
+        self.write("src/New.cs", "namespace N;\n\npublic class N\n{\n    // why\n}\n")
+        self.write("bin/Ignored.cs", "namespace N;\n// ignored\n")
+        self.assertEqual(inline.worktree_changed_lines(str(self.repo)), {"src/New.cs": set(range(1, 8))})
+        self.assertEqual(self.hits(), [("src/New.cs", 5, "// why")])
+
+    def test_deleted_files_are_left_out(self):
+        (self.repo / "src/A.cs").unlink()
+        self.assertEqual(inline.worktree_changed_lines(str(self.repo)), {})
+        self.assertEqual(self.hits(), [])
+
+    def test_unchanged_comment_and_deleted_comment_are_not_refused(self):
+        self.edit("return 1;", "return 2;")
+        self.assertEqual(self.hits(), [])
+        self.edit("    // base comment\n", "")
+        self.assertEqual(self.hits(), [])
+
+    def test_licence_header_is_skipped_but_the_same_comment_after_a_using_is_refused(self):
+        header = "// Copyright Example.\n/* Licensed under MIT. */\n"
+        self.write("src/Header.cs", header + "namespace H;\n\npublic class H;\n")
+        self.write("src/After.cs", "using System;\n" + header + "namespace H;\n")
+        self.assertEqual(self.hits(), [("src/After.cs", 2, "// Copyright Example."),
+                                       ("src/After.cs", 3, "/* Licensed under MIT. */")])
+
+    def test_generated_files_are_skipped(self):
+        self.write("src/Model.g.cs", "namespace G;\n// generated\n")
+        self.write("src/Snapshot.cs", "namespace G;\n// <auto-generated />\n// snapshot\n")
+        self.assertEqual(self.hits(), [])
+
+    def test_xml_doc_comment_is_allowed_and_four_slashes_are_refused(self):
+        self.edit("    public int B()", "    /// <summary>Doc.</summary>\n    //// four\n    public int B()")
+        self.assertEqual(self.hits(), [("src/A.cs", 7, "//// four")])
+
+    def test_paths_limit_the_check(self):
+        self.edit("return 1;", "return 2; // why")
+        self.write("src/Other.cs", "namespace O;\n// other\n")
+        self.assertEqual(self.hits({"src/Other.cs"}), [("src/Other.cs", 2, "// other")])
+        self.assertEqual(self.hits({"src/A.cs"}), [("src/A.cs", 8, "// why")])
+
+    def test_repository_without_head_is_a_git_error(self):
+        (self.repo / ".git").rename(self.repo / "old-git")
+        self.git("init", "-q", "-b", "main")
+        with self.assertRaises(inline.GitError):
+            self.hits()
+
+
+TF_BASE = 'resource "aws_s3_bucket" "b" {\n  # old\n  bucket = "b"\n}\n'
+PY_BASE = "import os\n\n# old\nx = 1\n"
+DOCKER_BASE = "FROM alpine\n# old\nRUN true\n"
+YAML_BASE = "on: push\n# old\njobs: {}\n"
+SH_BASE = "#!/bin/sh\nset -e\n# old\necho a\n"
+
+
+class CoveredTypesTest(unittest.TestCase):
+    """The branch check (inline_comments and the CLI) for Terraform, Python, Dockerfiles, YAML and shell, next to C#."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name) / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.commit({"src/A.cs": BASE, "infra/main.tf": TF_BASE, "tools/a.py": PY_BASE, "app/Dockerfile": DOCKER_BASE,
+                     "ci/w.yml": YAML_BASE, "scripts/run.sh": SH_BASE})
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def git(self, *args):
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@t"}
+        subprocess.run(["git", "-c", "commit.gpgsign=false", *args], cwd=self.repo, env=env, check=True,
+                       capture_output=True)
+
+    def commit(self, files):
+        for path, text in files.items():
+            (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / path).write_text(text)
+            self.git("add", path)
+        self.git("commit", "-q", "--no-verify", "-m", "change")
+
+    def result(self):
+        return inline.inline_comments(str(self.repo), "origin/main")
+
+    def run_script(self):
+        return subprocess.run([str(SCRIPT), str(self.repo), "origin/main"], capture_output=True, text=True)
+
+    def assert_hits(self, files, *hits):
+        self.git("reset", "-q", "--hard", "origin/main")
+        self.commit(files)
+        self.assertEqual(self.result(), (list(hits), []))
+
+    def test_terraform_comments_on_added_lines_are_listed(self):
+        added = TF_BASE.replace('  bucket = "b"', '  # note\n  bucket = "b" // why\n  /* block\n  */')
+        self.assert_hits({"infra/main.tf": added}, ("infra/main.tf", 3, "# note"), ("infra/main.tf", 4, "// why"),
+                         ("infra/main.tf", 5, "/* block"))
+        self.assert_hits({"infra/x.TFTEST.HCL": 'run "a" {\n  # note\n}\n'}, ("infra/x.TFTEST.HCL", 2, "# note"))
+
+    def test_terraform_strings_templates_heredocs_directives_and_headers_are_not_comments(self):
+        text = ('# licence header\n// more header\n/* and more */\nresource "a" "b" {\n'
+                '  description = "see # note // here /* x */ \\" # still"\n'
+                '  name = "${lookup(var.m, "#k", "}//")}-%{ if x }# y%{ endif }"\n'
+                '  escaped = "$${not # a template} %%{ also # not }"\n'
+                '  policy = <<-EOF\n    # note\n    // note\n  EOF\n'
+                '  plain = <<EOT\n# note\nEOT\n'
+                '  #trivy:ignore:AVD-AWS-0089\n  # tfsec:ignore:aws-s3-enable-versioning\n'
+                '  //checkov:skip=CKV_AWS_18\n  # tflint-ignore: terraform_unused_declarations\n}\n')
+        self.assert_hits({"infra/main.tf": text})
+
+    def test_terraform_untouched_and_deleted_comments_are_not_listed(self):
+        self.assert_hits({"infra/main.tf": TF_BASE.replace('"b"\n}', '"c"\n}')})
+        self.assert_hits({"infra/main.tf": TF_BASE.replace("  # old\n", "")})
+
+    def test_terraform_that_cannot_be_scanned_is_not_checked(self):
+        self.commit({"infra/main.tf": TF_BASE + 'locals {\n  p = <<EOF\n  # note\n}\n'})
+        self.assertEqual(self.result(), ([], [("infra/main.tf", "a heredoc <<EOF never closes")]))
+
+    def test_cli_exits_1_on_a_terraform_hit(self):
+        self.commit({"infra/main.tf": "# header\n" + TF_BASE.replace("{\n", "{\n  # note\n", 1)})
+        res = self.run_script()
+        self.assertEqual((res.returncode, res.stdout, res.stderr), (1, "infra/main.tf:3: # note\n", ""))
+
+    def test_python_comments_on_added_lines_are_listed(self):
+        self.assert_hits({"tools/a.py": PY_BASE.replace("x = 1", "x = 1  # note")}, ("tools/a.py", 4, "# note"))
+        self.assert_hits({"tools/b.PY": "x = 1\n# note\n"}, ("tools/b.PY", 2, "# note"))
+
+    def test_python_strings_docstrings_directives_and_headers_are_not_comments(self):
+        text = ('#!/usr/bin/env python3\n# -*- coding: utf-8 -*-\n# Copyright Example.\n'
+                '"""Docstring # note."""\n\n'
+                's = "# note"\nt = """\n# note\n"""\nf = f"{s!r} # note"\n'
+                'import os  # noqa: F401\ny = []  # type: list[int]\nz = 1  # pragma: no cover\n')
+        self.assert_hits({"tools/c.py": text})
+
+    def test_python_untouched_and_deleted_comments_are_not_listed(self):
+        self.assert_hits({"tools/a.py": PY_BASE.replace("x = 1", "x = 2")})
+        self.assert_hits({"tools/a.py": PY_BASE.replace("# old\n", "")})
+
+    def test_python_that_cannot_be_tokenized_is_not_checked(self):
+        self.commit({"tools/bad.py": 'x = 1  # note\ns = """never closed\n'})
+        hits, unchecked = self.result()
+        self.assertEqual(hits, [])
+        self.assertEqual([path for path, _ in unchecked], ["tools/bad.py"])
+        self.assertIn("EOF in multi-line string", unchecked[0][1])
+        res = self.run_script()
+        self.assertEqual((res.returncode, res.stdout), (0, ""))
+        self.assertRegex(res.stderr, r"^tools/bad\.py: not checked \(Python's tokenizer rejected it: .+\)\n$")
+
+    def test_python_without_an_extension_is_covered_by_its_shebang(self):
+        self.assert_hits({"bin/tool": "#!/usr/bin/env python3\nx = 1  # note\n", "bin/script": "#!/bin/sh\n# x\n",
+                          "bin/.hidden": "# x\n"}, ("bin/tool", 2, "# note"))
+        self.assertEqual(inline.changed_lines(str(self.repo), "origin/main"),
+                         {"bin/tool": {1, 2}, "bin/script": {1, 2}})
+
+    def test_dockerfile_comments_on_added_lines_are_listed(self):
+        added = DOCKER_BASE.replace("RUN true", "# note\nRUN true\n    # indented")
+        self.assert_hits({"app/Dockerfile": added}, ("app/Dockerfile", 3, "# note"),
+                         ("app/Dockerfile", 5, "# indented"))
+        names = ["Dockerfile.dev", "web.Dockerfile", "DOCKERFILE"]
+        self.assert_hits({f"x/{name}": "FROM a\n# note\n" for name in names},
+                         *[(f"x/{name}", 2, "# note") for name in sorted(names)])
+
+    def test_dockerfile_directives_headers_heredocs_and_trailing_hashes_are_not_comments(self):
+        text = ("# syntax=docker/dockerfile:1.7\n# escape=\\\n# header\n\nFROM alpine\n"
+                "# Syntax=docker/dockerfile:1\n#check=skip=all\n"
+                "RUN <<EOF\n# note\nEOF\nCOPY <<-'A' <<\"B\" /x\n# a\nA\n# b\nB\n"
+                "RUN echo '# note' # note\n")
+        self.assert_hits({"app/Dockerfile": text})
+        self.assert_hits({"app/Dockerfile": "# syntax=docker/dockerfile:1.8\n" + DOCKER_BASE})
+
+    def test_dockerfile_untouched_and_deleted_comments_are_not_listed(self):
+        self.assert_hits({"app/Dockerfile": DOCKER_BASE.replace("true", "false")})
+        self.assert_hits({"app/Dockerfile": DOCKER_BASE.replace("# old\n", "")})
+
+    def test_only_deleted_comment_lines_give_no_hits_in_any_type(self):
+        self.assert_hits({"src/A.cs": BASE.replace("    // base comment\n", ""),
+                          "infra/main.tf": TF_BASE.replace("  # old\n", ""),
+                          "tools/a.py": PY_BASE.replace("# old\n", ""),
+                          "app/Dockerfile": DOCKER_BASE.replace("# old\n", "")})
+        res = self.run_script()
+        self.assertEqual((res.returncode, res.stdout, res.stderr), (0, "", ""))
+
+    def test_a_changed_line_holding_an_older_comment_is_listed(self):
+        self.assert_hits({"infra/main.tf": TF_BASE.replace("  # old", "  # old, reworded")},
+                         ("infra/main.tf", 2, "# old, reworded"))
+
+    def test_other_files_are_not_scanned(self):
+        self.assert_hits({"app/Dockerfile.dockerignore": "# x\n", "app/.dockerignore": "# x\n",
+                          "infra/.terraform.lock.hcl": "# x\nprovider \"a\" {}\n# y\n",
+                          "infra/other.hcl": "a = 1\n# x\n", "README.md": "# heading\n", "x.ps1": "a=1\n# x\n",
+                          "x.toml": "a = 1\n# x\n"})
+        self.assertEqual(inline.changed_lines(str(self.repo), "origin/main"), {})
+        self.assertEqual([inline.language(name) for name in ("Dockerfile.dockerignore", ".terraform.lock.hcl",
+                                                             "README.md", "x.tf", "y.py", "Dockerfile", "A.cs",
+                                                             "x.yml", "X.YAML", "y.sh")],
+                         [None, None, None, "Terraform", "Python", "Dockerfile", "C#", "YAML", "YAML", "Shell"])
+
+    def test_yaml_comments_on_added_lines_are_listed(self):
+        self.assert_hits({"ci/w.yml": YAML_BASE.replace("jobs: {}", "# note\njobs: {} # why")},
+                         ("ci/w.yml", 3, "# note"), ("ci/w.yml", 4, "# why"))
+        self.assert_hits({"x/a.YAML": "a: 1\n  # note\n"}, ("x/a.YAML", 2, "# note"))
+
+    def test_yaml_strings_block_scalars_directives_and_headers_are_not_comments(self):
+        text = ("# header\n%YAML 1.2\n---\n# more header\n\n"
+                "a: 'x # y'\nb: \"x # y\"\nc: 'it''s # y'\nd: \"q \\\" # y\"\n"
+                "e: 'multi\n  # not\n  line'\nf: \"multi\n  # not\"\n"
+                "g: a#b\nh: http://x/#frag\ni: it's\n"
+                "steps:\n  - run: |\n      # shellcheck disable=SC2086\n      # setup\n      echo \"#x\"\n\n"
+                "  - run: >-\n      # folded\n  - uses: x\nk: |2-\n  # body\nl: >+1\n  # body\n"
+                "# yamllint disable-line rule:line-length\n#zizmor: ignore[foo]\n# trivy:ignore:AVD-1\n"
+                "# checkov:skip=CKV_1\n# yaml-language-server: $schema=x\nm: 1 # gitleaks:allow\n"
+                "n: [a, 'b # c', \"d # e\"]\no: {k: 'v # w'}\np: &anchor 'q # r'\ns: !!str 't # u'\n"
+                "- 'v # w'\n? 'x # y'\n")
+        self.assert_hits({"ci/x.yaml": text})
+
+    def test_yaml_comment_after_a_block_indicator_or_a_pinned_action_is_listed(self):
+        text = "steps:\n  - run: | # why\n      echo a\n  - uses: actions/checkout@abc123 # v4.1.0\n"
+        self.assert_hits({"ci/p.yml": text}, ("ci/p.yml", 2, "# why"), ("ci/p.yml", 4, "# v4.1.0"))
+
+    def test_yaml_untouched_and_deleted_comments_are_not_listed(self):
+        self.assert_hits({"ci/w.yml": YAML_BASE.replace("on: push", "on: pull_request")})
+        self.assert_hits({"ci/w.yml": YAML_BASE.replace("# old\n", "")})
+
+    def test_yaml_with_an_unclosed_quoted_scalar_is_not_checked(self):
+        self.commit({"ci/d.yml": "a: \"never\nb: 1 # x\n", "ci/s.yml": "a: 'never\nb: 1 # x\n"})
+        self.assertEqual(self.result(), ([], [("ci/d.yml", "a double-quoted scalar never closes"),
+                                              ("ci/s.yml", "a single-quoted scalar never closes")]))
+
+    def test_shell_comments_on_added_lines_are_listed(self):
+        self.assert_hits({"scripts/run.sh": SH_BASE.replace("echo a", "# note\necho a # why")},
+                         ("scripts/run.sh", 4, "# note"), ("scripts/run.sh", 5, "# why"))
+        self.assert_hits({"x/b.SH": "set -e\n\t# note\n"}, ("x/b.SH", 2, "# note"))
+
+    def test_shell_strings_expansions_heredocs_directives_and_headers_are_not_comments(self):
+        text = ("#!/usr/bin/env bash\n# usage: run.sh\n#   it's a header\n\nset -e\n"
+                "echo '# a' \"# b\" $'# c \\' d' \"q \\\" # e\"\n"
+                "echo a#b $# ${#arr[@]} ${var#pre} ${var##pre} $((16#ff)) \\# x\n"
+                "cat <<EOF\n# body\nEOF\ncat <<-EOF\n\t# body\n\tEOF\ncat << 'EOF'\n# it's body\nEOF\n"
+                "cat <<\"EOF\" <<END\n# body\nEOF\n# body\nEND\ncat <<\\EOF\n# body\nEOF\n"
+                "# shellcheck disable=SC2086\necho $x # gitleaks:allow\n"
+                "x=$(\n  printf '%s' \"$(echo \"a # b\")\"\n)\ny=$((a<<b))\n")
+        self.assert_hits({"scripts/s.sh": text})
+
+    def test_shell_quoted_braces_in_an_expansion_and_an_escaped_space_are_not_word_breaks(self):
+        self.assert_hits({"scripts/d.sh": "set -e\necho ${x:-\"}\"}\necho \"a # b\"\n",
+                          "scripts/s.sh": "set -e\necho ${y:-'{'}\necho \"a # b\"\n",
+                          "scripts/e.sh": "set -e\necho a\\ #b\necho a\\\\ # why\n"},
+                         ("scripts/e.sh", 3, "# why"))
+
+    def test_shell_here_string_is_not_a_heredoc(self):
+        self.assert_hits({"scripts/h.sh": "echo a\ncat <<<EOF\necho b # why\n"}, ("scripts/h.sh", 3, "# why"))
+
+    def test_shell_untouched_and_deleted_comments_are_not_listed(self):
+        self.assert_hits({"scripts/run.sh": SH_BASE.replace("echo a", "echo b")})
+        self.assert_hits({"scripts/run.sh": SH_BASE.replace("# old\n", "")})
+
+    def test_shell_without_an_extension_is_covered_by_its_shebang(self):
+        self.assert_hits({"bin/run": "#!/usr/bin/env bash\necho a # why\n", "bin/opt": "#!/usr/bin/env -S bash -e\n"
+                          "echo a # why\n", "bin/sh": "#!/bin/sh\necho a # why\n", "bin/fishy": "#!/usr/bin/fish\n"
+                          "echo a # why\n"}, ("bin/opt", 2, "# why"), ("bin/run", 2, "# why"), ("bin/sh", 2, "# why"))
+
+    def test_shell_with_an_unclosed_quote_or_heredoc_is_not_checked(self):
+        self.commit({"scripts/q.sh": "echo 'never\necho a # x\n", "scripts/h.sh": "echo a\ncat <<EOF\n# x\n"})
+        self.assertEqual(self.result(), ([], [("scripts/h.sh", "a heredoc <<EOF never closes"),
+                                              ("scripts/q.sh", "a ' quote never closes")]))
+
+    def test_cli_lists_yaml_and_shell_hits_and_files_not_checked(self):
+        self.commit({"ci/w.yml": YAML_BASE + "y: 2 # why\n", "scripts/run.sh": SH_BASE + "echo b # why\n",
+                     "ci/bad.yml": "a: \"never\n", "scripts/bad.sh": "echo 'never\n"})
+        res = self.run_script()
+        self.assertEqual((res.returncode, res.stdout), (1, "ci/w.yml:4: # why\nscripts/run.sh:5: # why\n"))
+        self.assertEqual(res.stderr, "ci/bad.yml: not checked (a double-quoted scalar never closes)\n"
+                                     "scripts/bad.sh: not checked (a ' quote never closes)\n")
+
+
+if __name__ == "__main__":
+    unittest.main()
