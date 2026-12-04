@@ -4,8 +4,8 @@
 Usage: route <job-id>
 
 Reads `risk` and `surfaces` from intake.md (through job.json), looks them up in
-config.json's `routing` and `surface_reviewers` tables, and records the result
-in job.json with `job agents`. Prints the agent set.
+config.json's `routing`, `surface_reviewers` and `builder_models` tables, and
+records the result in job.json with `job agents`. Prints the agent set.
 """
 
 import json
@@ -20,34 +20,60 @@ FACTORY = Path(__file__).resolve().parents[1]
 CONFIG = json.loads((FACTORY / "config.json").read_text())
 
 
-def die(msg):
-    print(f"route: {msg}", file=sys.stderr)
-    sys.exit(1)
+class RouteError(Exception):
+    pass
+
+
+def agents_for(risk, surfaces, config):
+    """The agent set for a job of this risk touching these surfaces.
+
+    A `surface_reviewers` entry is either `{reviewer: model}` for every risk,
+    or `{risk: {reviewer: model}}` when the model depends on the job's risk.
+    `builder_models` maps a risk to the builder's model; without it the
+    builder keeps its agent file's model.
+    """
+    base = config["routing"].get(risk)
+    if base is None:
+        raise RouteError(f"risk {risk!r} isn't in config.json routing ({', '.join(config['routing'])})")
+    reviewers = dict(base)
+    for surface in surfaces:
+        extra = config["surface_reviewers"].get(surface)
+        if extra is None:
+            raise RouteError(f"surface {surface!r} isn't in config.json surface_reviewers "
+                             f"({', '.join(config['surface_reviewers'])})")
+        if risk in extra:
+            extra = extra[risk]
+        elif any(isinstance(v, dict) for v in extra.values()):
+            raise RouteError(f"surface {surface!r} has no entry for risk {risk!r} in config.json surface_reviewers")
+        reviewers.update(extra)
+    agents = {"reviewers": reviewers}
+    builder = config.get("builder_models", {}).get(risk)
+    if builder:
+        agents["builder"] = builder
+    return agents
 
 
 def main(argv):
     if len(argv) != 1:
-        die("usage: route <job-id>")
+        sys.exit("route: usage: route <job-id>")
     job_id = argv[0]
     job_bin = str(FACTORY / "bin" / "job")
     res = subprocess.run([sys.executable, job_bin, "sync", job_id], capture_output=True, text=True)
     if res.returncode != 0:
-        die(res.stderr.strip())
+        sys.exit(f"route: {res.stderr.strip()}")
     job = json.loads((FACTORY / "jobs" / job_id / "job.json").read_text())
-    intake = job["intake"] or die(f"{job_id} has no intake.md")
-    risk = CONFIG["routing"].get(intake["risk"]) or die(
-        f"risk {intake['risk']!r} isn't in config.json routing ({', '.join(CONFIG['routing'])})")
-    reviewers = dict(risk)
-    for surface in intake["surfaces"]:
-        extra = CONFIG["surface_reviewers"].get(surface)
-        if extra is None:
-            die(f"surface {surface!r} isn't in config.json surface_reviewers ({', '.join(CONFIG['surface_reviewers'])})")
-        reviewers.update(extra)
-    agents = {"reviewers": reviewers}
+    intake = job["intake"]
+    if not intake:
+        sys.exit(f"route: {job_id} has no intake.md")
+    try:
+        agents = agents_for(intake["risk"], intake["surfaces"], CONFIG)
+    except RouteError as e:
+        sys.exit(f"route: {e}")
     res = subprocess.run([sys.executable, job_bin, "agents", job_id, json.dumps(agents)], capture_output=True, text=True)
     if res.returncode != 0:
-        die(res.stderr.strip())
-    print(f"{job_id}: reviewers " + ", ".join(f"{k} {v}" for k, v in reviewers.items()))
+        sys.exit(f"route: {res.stderr.strip()}")
+    builder = f"; builder {agents['builder']}" if "builder" in agents else ""
+    print(f"{job_id}: reviewers " + ", ".join(f"{k} {v}" for k, v in agents["reviewers"].items()) + builder)
 
 
 if __name__ == "__main__":

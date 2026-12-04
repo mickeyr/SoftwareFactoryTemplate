@@ -30,6 +30,7 @@ _loader.exec_module(job)
 # change, so they pass whatever base branch, concurrency, merge method or rounds it sets.
 job.CONFIG = {**job.CONFIG, "base_branch": "main", "concurrency": 3, "merge_method": "squash", "max_rounds": 3}
 job.BASE, job.CONCURRENCY = "main", 3
+job.COPILOT, job.COPILOT_RISKS, job.BOARD = {}, set(), {}
 
 REPO = "repos/o/r"
 
@@ -224,6 +225,22 @@ class JobOnGiteaTest(GiteaTest):
                          f"{self.url}/o/r/src/branch/factory-state/001-x/decision.md")
         self.assertEqual(job.file_url("factory-proof", "001-x/page.png", raw=True),
                          f"{self.url}/o/r/raw/branch/factory-proof/001-x/page.png")
+
+    def test_board_reads_milestones_and_sets_the_priority_label_and_milestone(self):
+        self.addCleanup(setattr, job, "BOARD", job.BOARD)
+        job.BOARD = {"enabled": True, "priorities": ["P0", "P1"], "label_prefix": "priority:"}
+        self.answer(**{f"GET_{REPO}/milestones": [{"id": 70, "title": "Sprint 1", "due_on": "2026-12-06T23:59:59Z"}],
+                       f"GET_{REPO}/issues/5": {"number": 5, "labels": [{"name": "priority:P1", "id": 11}]},
+                       f"GET_{REPO}/labels": [{"name": "priority:P1", "id": 11}, {"name": "priority:P0", "id": 10}],
+                       f"POST_{REPO}/issues/5/labels": [], f"DELETE_{REPO}/issues/5/labels/11": None,
+                       f"PATCH_{REPO}/issues/5": {"number": 5, "state": "open"}})
+        [sprint] = job.board_sprints()
+        job.board_set(5, priority="P0", sprint=sprint)
+        calls = self.calls()
+        self.assertEqual(calls[0], ("GET", f"{REPO}/milestones", {"state": "open", "limit": "50", "page": "1"}, None))
+        self.assertIn(("POST", f"{REPO}/issues/5/labels", {}, {"labels": ["priority:P0"]}), calls)
+        self.assertIn(("DELETE", f"{REPO}/issues/5/labels/11", {}, None), calls)
+        self.assertEqual(calls[-1], ("PATCH", f"{REPO}/issues/5", {}, {"milestone": 70}))
 
     def test_operator_is_the_tokens_user(self):
         self.server.answers["GET user"] = {"login": "op"}

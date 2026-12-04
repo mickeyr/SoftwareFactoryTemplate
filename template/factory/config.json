@@ -30,8 +30,49 @@
       "ui": "opus"
     },
     "security": {
-      "security": "opus"
+      "low": {
+        "security": "opus"
+      },
+      "medium": {
+        "security": "opus"
+      },
+      "high": {
+        "security": "claude-mythos-5-2"
+      }
     }
+  },
+  "builder_models": {
+    "low": "sonnet",
+    "medium": "opus",
+    "high": "opus"
+  },
+  "copilot": {
+    "enabled": false,
+    "risks": [
+      "medium",
+      "high"
+    ],
+    "fix_rounds": 0,
+    "review_timeout_minutes": 30,
+    "effort": "balanced"
+  },
+  "inline_comments": false,
+  "board": {
+    "enabled": false,
+    "priorities": [
+      "P0",
+      "P1",
+      "P2"
+    ],
+    "deferred": [],
+    "github_project": "",
+    "fields": {
+      "priority": "Priority",
+      "sprint": "Iteration",
+      "status": "Status"
+    },
+    "in_progress": "In progress",
+    "label_prefix": "priority:"
   },
   "protected_paths": [
     "factory/checks.sh",

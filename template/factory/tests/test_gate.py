@@ -27,6 +27,7 @@ _loader.exec_module(gate)
 # The tests are written for the template's own config.json values; pin the ones a project is told to
 # change, so they pass whatever base branch or protected paths it sets.
 gate.CONFIG = {**gate.CONFIG, "base_branch": "main", "protected_paths": ["factory/checks.sh", "factory/config.json"]}
+gate.INLINE_COMMENTS = False
 
 TEST_PATH = "tests/integration/test_fake.py"
 # Windows can't run a shebang script as `docker`, so the tests that need the fake daemon are Linux and macOS only.
@@ -460,6 +461,57 @@ class GateModesTest(GateTestCase):
         code, out, err = self.run_mode(gate.checks, "test-job")
         self.assertEqual(code, 0, err)
         self.assertIn(self.own_line(), out)
+
+    def commit_file(self, path, text):
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@t"}
+        (self.worktree / path).parent.mkdir(parents=True, exist_ok=True)
+        (self.worktree / path).write_text(text)
+        for args in (["add", path], ["-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "-m", path]):
+            subprocess.run(["git", *args], cwd=self.worktree, env=env, check=True, capture_output=True)
+
+    def inline_comments_on(self):
+        self.addCleanup(setattr, gate, "INLINE_COMMENTS", gate.INLINE_COMMENTS)
+        gate.INLINE_COMMENTS = True
+
+    def test_inline_comments_are_not_checked_by_default(self):
+        self.fake_checks(self.own_line())
+        self.commit_file("src/a.py", "x = 1  # set x\n")
+        self.addCleanup(setattr, gate, "INLINE_COMMENTS", gate.INLINE_COMMENTS)
+        gate.INLINE_COMMENTS = False
+        code, out, _ = self.run_mode(gate.gate, "test-job", "gate")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("## Inline comments", (self.job_dir / "round-1" / "checks.md").read_text())
+
+    def test_inline_comment_fails_the_gate_and_is_listed(self):
+        self.inline_comments_on()
+        self.fake_checks(self.own_line())
+        self.commit_file("src/a.py", "x = 1  # set x\n")
+        code, out, _ = self.run_mode(gate.gate, "test-job", "gate")
+        self.assertEqual(code, 1)
+        self.assertIn("inline comment check failed (1 on changed lines)", out)
+        text = (self.job_dir / "round-1" / "checks.md").read_text()
+        self.assertTrue(text.startswith("GATE: FAIL\n"))
+        self.assertIn("- Inline comments: inline comment check failed (1 on changed lines)", text)
+        self.assertIn("## Inline comments\nOn changed lines: 1\n- `src/a.py:1: # set x`", text)
+        self.assertEqual(self.integration_calls(), 1)
+
+    def test_branch_without_inline_comments_passes(self):
+        self.inline_comments_on()
+        self.fake_checks(self.own_line())
+        self.commit_file("src/a.py", '"""Doc."""\nx = 1\n')
+        code, out, _ = self.run_mode(gate.gate, "test-job", "gate")
+        self.assertEqual(code, 0, out)
+        self.assertIn("- Inline comments: inline comment check passed",
+                      (self.job_dir / "round-1" / "checks.md").read_text())
+
+    def test_merge_does_not_check_inline_comments(self):
+        self.inline_comments_on()
+        self.fake_checks(self.own_line())
+        self.commit_file("src/a.py", "x = 1  # set x\n")
+        code, out, _ = self.run_mode(gate.gate, "test-job", "--merge")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("Inline comments", (self.job_dir / "round-1" / "merge-checks.md").read_text())
 
     def test_hook_fails_when_output_names_another_worktree(self):
         self.fake_checks(FOREIGN_LINE)

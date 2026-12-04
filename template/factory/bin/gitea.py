@@ -139,6 +139,8 @@ def call(url, path, *args):
         if "creator" in params:
             query["created_by"] = params["creator"][0]
         return json.dumps(listing(rest, **query))
+    if method == "GET" and rest == "milestones":
+        return json.dumps(listing(rest, state=params.get("state", ["open"])[0]))
     if method == "GET" and rest == "pulls":
         # No filter by head branch, so it is applied here to every open pull request.
         found = as_github(pages(url, f"{repo}/pulls?state={params.get('state', ['open'])[0]}"))

@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Start a factory dashboard in the background, and stop it again.
+
+A started dashboard runs in a session of its own, so closing the terminal
+leaves it serving. Each one is recorded in
+factory/jobs/.dashboard-<port>.json and logs to factory/jobs/.dashboard-<port>.log
+(plain files, so neither the local dashboard nor `factory/bin/job` sees them as
+a job). A recorded process is only signalled while its start time and command
+line, as `ps` prints them, still match the record. Linux and macOS only: on
+Windows, run the server the README names in a terminal of its own.
+
+Usage:
+  dashboard start local [--port N]
+      serve factory/ on 127.0.0.1 (default port 8000), this machine's jobs
+  dashboard start remote [--port N]
+      run `store serve` on 127.0.0.1 (default port 8001), the state branch
+      named by FACTORY_STATE_BRANCH
+  dashboard stop
+      stop every dashboard `start` recorded, on any port and of either kind
+"""
+
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+FACTORY = Path(__file__).resolve().parents[1]
+JOBS = FACTORY / "jobs"
+STORE = FACTORY / "bin" / "store"
+DEFAULT_PORTS = {"local": 8000, "remote": 8001}
+WAIT_SECONDS = 10
+STOP_TASK = "factory/bin/dashboard stop"
+
+
+def record_path(port):
+    return JOBS / f".dashboard-{port}.json"
+
+
+def log_path(port):
+    return JOBS / f".dashboard-{port}.log"
+
+
+def address(port):
+    return f"http://127.0.0.1:{port}/dashboard.html"
+
+
+def describe(record):
+    branch = f" (branch {record['branch']})" if record.get("kind") == "remote" else ""
+    return f"{address(record['port'])}{branch}"
+
+
+def ps(pid, field):
+    """One `ps` field of a process, or None when `ps -p` doesn't find it. The C
+    locale keeps `lstart` in one format whatever the user's locale is."""
+    result = subprocess.run(["ps", "-ww", "-o", f"{field}=", "-p", str(pid)],
+                            capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
+    value = result.stdout.strip()
+    return value if result.returncode == 0 and value else None
+
+
+def identity(pid):
+    """The start time and command line `ps` prints for a process, or None."""
+    lstart = ps(pid, "lstart")
+    command = ps(pid, "command")
+    if lstart is None or command is None:
+        return None
+    return {"lstart": lstart, "command": command}
+
+
+def verified(record):
+    """Whether the recorded process still runs, as the same process: its id
+    is found and its start time and command line equal the recorded ones."""
+    pid = record.get("pid")
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    return identity(pid) == {"lstart": record.get("lstart"), "command": record.get("command")}
+
+
+def terminate(record):
+    """SIGTERM the recorded process, only if it passes the identity check.
+    False when it fails the check or exited between the check and the signal."""
+    if not verified(record):
+        return False
+    try:
+        os.kill(record["pid"], signal.SIGTERM)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def wait_gone(record):
+    """Wait until the recorded process no longer passes the identity check."""
+    deadline = time.monotonic() + WAIT_SECONDS
+    while verified(record):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+def read_record(path):
+    try:
+        record = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def staged(path, record):
+    """A file beside `path` holding `record`, so the record appears whole."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(record, indent=2) + "\n")
+    return tmp
+
+
+def claim(path, record):
+    """Create `path` holding `record`, only if no file is there: of two starts
+    on one port, exactly one gets the record."""
+    tmp = staged(path, record)
+    try:
+        os.link(tmp, path)
+        return True
+    except FileExistsError:
+        return False
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def replace(path, record):
+    os.replace(staged(path, record), path)
+
+
+def drop(path, record):
+    """Delete `path` only while it still holds `record`, so a start never
+    deletes a record another start has put there since."""
+    if path.exists() and read_record(path) == record:
+        path.unlink(missing_ok=True)
+
+
+def port_open(port):
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def start(kind, port):
+    """Start one dashboard. The record is claimed before anything else, holding
+    this start's own identity and `starting`, so a second start on the same
+    port at the same time finds it, starts nothing and deletes nothing."""
+    JOBS.mkdir(parents=True, exist_ok=True)
+    path = record_path(port)
+    mine = {"starting": True, "pid": os.getpid(), "port": port, "kind": kind, **(identity(os.getpid()) or {})}
+    if not claim(path, mine):
+        record = read_record(path)
+        if record is not None and verified(record):
+            if record.get("starting"):
+                print(f"dashboard: another start of a dashboard on port {port} is in progress; nothing started",
+                      file=sys.stderr)
+                return 1
+            if record.get("kind") == kind:
+                print(f"the {kind} dashboard is already running: {describe(record)}")
+                return 0
+            print(f"dashboard: port {port} is held by the {record.get('kind')} dashboard: {describe(record)}",
+                  file=sys.stderr)
+            return 1
+        drop(path, record)
+        if not claim(path, mine):
+            print(f"dashboard: another start of a dashboard on port {port} is in progress; nothing started",
+                  file=sys.stderr)
+            return 1
+    if port_open(port):
+        drop(path, mine)
+        print(f"dashboard: port {port} is in use by another program; nothing started", file=sys.stderr)
+        return 1
+    log = log_path(port)
+    if kind == "local":
+        command = [sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1",
+                   "--directory", str(FACTORY)]
+    else:
+        command = [sys.executable, str(STORE), "serve", "--port", str(port)]
+    with open(log, "wb") as out:
+        proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+    record = {"pid": proc.pid, "port": port, "kind": kind, "log": str(log), **(identity(proc.pid) or {})}
+    if kind == "remote":
+        record["branch"] = os.environ.get("FACTORY_STATE_BRANCH", "")
+    replace(path, record)
+    deadline = time.monotonic() + WAIT_SECONDS
+    while proc.poll() is None and not port_open(port) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    if proc.poll() is None and "lstart" in record and port_open(port):
+        print(f"started the {kind} dashboard: {describe(record)}; log {log}; `{STOP_TASK}` stops it")
+        return 0
+    drop(path, record)
+    if proc.poll() is None and terminate(record):
+        try:
+            proc.wait(timeout=WAIT_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+    print(f"dashboard: the {kind} dashboard failed to start on port {port}; see the log {log}"
+          + "".join(f"\n  {line}" for line in log_tail(log)), file=sys.stderr)
+    return 1
+
+
+def log_tail(log, lines=20):
+    """The last lines of a dashboard's log, or none when it can't be read."""
+    try:
+        return log.read_text(errors="replace").splitlines()[-lines:]
+    except OSError:
+        return []
+
+
+def stop():
+    """Stop every recorded dashboard. A record a start is still writing (it
+    holds `starting` and that start still runs) is left alone and nothing is
+    signalled for it."""
+    stopped = 0
+    failed = False
+    for path in sorted(JOBS.glob(".dashboard-*.json")):
+        record = read_record(path)
+        if record is not None and record.get("starting") and verified(record):
+            print(f"dashboard: a dashboard on port {record.get('port')} is still starting; run stop again "
+                  f"once it has started", file=sys.stderr)
+            failed = True
+            continue
+        if record is None or record.get("starting") or not terminate(record):
+            drop(path, record)
+            continue
+        if wait_gone(record):
+            print(f"stopped the {record.get('kind')} dashboard on port {record.get('port')}")
+            drop(path, record)
+            stopped += 1
+        else:
+            print(f"dashboard: the {record.get('kind')} dashboard on port {record.get('port')} "
+                  f"(pid {record['pid']}) did not exit within {WAIT_SECONDS} seconds; its record is kept",
+                  file=sys.stderr)
+            failed = True
+    if not stopped and not failed:
+        print("no dashboard is running")
+    return 1 if failed else 0
+
+
+def parse_port(text):
+    return int(text) if text.isdigit() and 0 < int(text) < 65536 else None
+
+
+def main(argv):
+    if os.name == "nt":
+        print("dashboard: needs `ps`, which Windows doesn't have; run "
+              "`python -m http.server 8000 --bind 127.0.0.1 --directory factory` in a terminal of its own instead",
+              file=sys.stderr)
+        return 1
+    if argv == ["stop"]:
+        return stop()
+    if len(argv) in (2, 4) and argv[0] == "start" and argv[1] in DEFAULT_PORTS:
+        if len(argv) == 2:
+            return start(argv[1], DEFAULT_PORTS[argv[1]])
+        port = parse_port(argv[3])
+        if argv[2] == "--port" and port is not None:
+            return start(argv[1], port)
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
