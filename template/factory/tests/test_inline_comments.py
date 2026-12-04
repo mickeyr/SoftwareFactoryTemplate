@@ -134,7 +134,9 @@ class InlineCommentsTest(unittest.TestCase):
         self.assertEqual(self.hits(), [])
 
     def test_paths_git_writes_with_a_tab_or_quoted_are_read(self):
-        paths = ["src/my file.cs", 'src/q"x.cs', "src/back\\slash.cs", "src/tab\tname.cs", "src/caf\u00e9.cs"]
+        paths = ["src/my file.cs", "src/caf\u00e9.cs"]
+        if os.name != "nt":
+            paths += ['src/q"x.cs', "src/back\\slash.cs", "src/tab\tname.cs"]
         self.commit({path: "namespace E;\n// note\n" for path in paths})
         self.assertEqual(inline.changed_lines(str(self.repo), "origin/main"), {path: {1, 2} for path in paths})
         self.assertEqual(self.hits(), sorted((path, 2, "// note") for path in paths))
@@ -274,7 +276,7 @@ class RefusedCommentsTest(unittest.TestCase):
         self.assertEqual(inline.refused_comments(str(self.repo), {"src/New.cs"}, staged=True), [])
 
     def test_staged_new_file_with_a_hostile_name_is_read_from_the_index(self):
-        name = "1:a b'\"$(touch pwned);x.cs"
+        name = "a b'$(touch pwned);x.cs" if os.name == "nt" else "1:a b'\"$(touch pwned);x.cs"
         self.write(name, "namespace W;\n// staged\n")
         self.git("add", name)
         self.write(name, "namespace W;\n")

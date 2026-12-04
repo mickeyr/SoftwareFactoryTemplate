@@ -348,7 +348,7 @@ runs the integration tests for the branch's changed integration test files
 (`integration.paths` and `integration.command` in `factory/config.json`; one
 command for every platform, or one each for `linux`, `macos` and `windows`). Dashboard: `factory/bin/dashboard start local`
 (Linux and macOS; it serves in the background, and `factory/bin/dashboard stop`
-stops it) or `python3 -m http.server 8000 --bind 127.0.0.1 --directory factory`,
+stops it) or `python3 factory/bin/store local` in a terminal of its own,
 then open http://127.0.0.1:8000/dashboard.html. Tests of the factory itself:
 `python3 -m unittest discover -s factory/tests`.
 

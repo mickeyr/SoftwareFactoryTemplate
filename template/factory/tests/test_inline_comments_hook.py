@@ -315,7 +315,7 @@ class HookTest(unittest.TestCase):
         self.assert_fails_open(self.stop_event(cwd=empty))
 
     def test_hostile_names_are_only_ever_arguments(self):
-        name = "a b'\"$(touch pwned);x"
+        name = "a b'$(touch pwned);x" if os.name == "nt" else "a b'\"$(touch pwned);x"
         weird = self.repo / "src" / f"{name}.cs"
         weird.write_text("namespace W;\n// why\n")
         self.assert_refused(self.edit_event(weird), f"src/{name}.cs:2: // why")

@@ -100,7 +100,7 @@ def edited(event):
     if not isinstance(file_path, str):
         raise HookError("tool_input.file_path is not a string")
     path = os.path.realpath(os.path.join(event.get("cwd") or os.getcwd(), file_path))
-    if not inline.covered(path, lambda name: Path(name).read_bytes().decode(errors="replace")):
+    if not inline.covered(Path(path).as_posix(), lambda name: Path(name).read_bytes().decode(errors="replace")):
         return []
     root = toplevel(os.path.dirname(path))
     return [(root, {Path(os.path.relpath(path, root)).as_posix()}, False)]
