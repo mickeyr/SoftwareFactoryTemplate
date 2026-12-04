@@ -203,8 +203,17 @@ def start(kind, port):
             proc.wait(timeout=WAIT_SECONDS)
         except subprocess.TimeoutExpired:
             pass
-    print(f"dashboard: the {kind} dashboard failed to start on port {port}; see the log {log}", file=sys.stderr)
+    print(f"dashboard: the {kind} dashboard failed to start on port {port}; see the log {log}"
+          + "".join(f"\n  {line}" for line in log_tail(log)), file=sys.stderr)
     return 1
+
+
+def log_tail(log, lines=20):
+    """The last lines of a dashboard's log, or none when it can't be read."""
+    try:
+        return log.read_text(errors="replace").splitlines()[-lines:]
+    except OSError:
+        return []
 
 
 def stop():

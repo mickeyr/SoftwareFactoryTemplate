@@ -56,7 +56,7 @@ class DashboardTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.outer = Path(tmp.name)
+        self.outer = Path(tmp.name).resolve()
         self.factory = self.outer / "factory"
         (self.factory / "bin").mkdir(parents=True)
         for name in ["bin/dashboard", "bin/store", "bin/portable.py", "dashboard.html"]:
@@ -283,6 +283,7 @@ class DashboardTest(unittest.TestCase):
         self.assertIn("failed to start", result.stderr)
         self.assertIn(str(log), result.stderr)
         self.assertIn("isn't a valid branch name", log.read_text())
+        self.assertIn("isn't a valid branch name", result.stderr)
         self.assertFalse((self.jobs / f".dashboard-{port}.json").exists())
         self.assertEqual(self.servers(port), [])
 

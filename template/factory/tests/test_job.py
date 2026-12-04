@@ -422,7 +422,8 @@ class CostTest(unittest.TestCase):
         directory.mkdir(parents=True)
         self.transcript("b", "\n".join([self.prompt, self.usage("b", output_tokens=37000)]) + "\n",
                         project="-home-user")
-        if os.geteuid() != 0:
+        # Windows has no mode that hides a file from its owner, and root reads any file.
+        if os.name != "nt" and os.geteuid() != 0:
             locked = self.transcript("c", "\n".join([self.prompt, self.usage("c", output_tokens=99000)]) + "\n")
             locked.chmod(0)
             self.addCleanup(locked.chmod, 0o600)

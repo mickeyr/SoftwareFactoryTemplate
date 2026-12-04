@@ -12,6 +12,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -77,7 +78,7 @@ class HookTest(unittest.TestCase):
 
     def run_hook(self, event, raw=None):
         stdin = raw if raw is not None else json.dumps(event)
-        return subprocess.run([str(HOOK)], input=stdin, capture_output=True, text=True, cwd=self.tmp)
+        return subprocess.run([sys.executable, str(HOOK)], input=stdin, capture_output=True, text=True, cwd=self.tmp)
 
     def edit_event(self, path, tool="Edit", cwd=None):
         return {"hook_event_name": "PostToolUse", "tool_name": tool, "cwd": str(cwd or self.repo),

@@ -12,6 +12,7 @@ import importlib.machinery
 import importlib.util
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -89,7 +90,7 @@ class InlineCommentsTest(unittest.TestCase):
         return inline.inline_comments(str(self.repo), "origin/main")[0]
 
     def run_script(self, *args):
-        return subprocess.run([str(SCRIPT), *args], capture_output=True, text=True)
+        return subprocess.run([sys.executable, str(SCRIPT), *args], capture_output=True, text=True)
 
     def test_comment_on_added_line_is_listed_and_untouched_one_is_not(self):
         self.commit({"src/A.cs": BASE.replace("        return 1;", "        // added note\n        return 1;")})
@@ -365,7 +366,8 @@ class CoveredTypesTest(unittest.TestCase):
         return inline.inline_comments(str(self.repo), "origin/main")
 
     def run_script(self):
-        return subprocess.run([str(SCRIPT), str(self.repo), "origin/main"], capture_output=True, text=True)
+        return subprocess.run([sys.executable, str(SCRIPT), str(self.repo), "origin/main"], capture_output=True,
+                              text=True)
 
     def assert_hits(self, files, *hits):
         self.git("reset", "-q", "--hard", "origin/main")
