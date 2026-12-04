@@ -517,7 +517,7 @@ async function loadJobs() {
 
 // ---- Drawer --------------------------------------------------------------
 
-// python -m http.server serves an HTML index for directories; read its links.
+// factory/bin/store serves an HTML index for directories; read its links.
 async function listFiles(dir) {
   const doc = new DOMParser().parseFromString(await fetchText(dir), 'text/html')
   const hrefs = [...doc.querySelectorAll('a')].map((a) => decodeURIComponent(a.getAttribute('href')))

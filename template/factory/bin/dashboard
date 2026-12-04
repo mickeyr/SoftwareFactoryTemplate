@@ -7,11 +7,11 @@ factory/jobs/.dashboard-<port>.json and logs to factory/jobs/.dashboard-<port>.l
 (plain files, so neither the local dashboard nor `factory/bin/job` sees them as
 a job). A recorded process is only signalled while its start time and command
 line, as `ps` prints them, still match the record. Linux and macOS only: on
-Windows, run the server the README names in a terminal of its own.
+Windows, run `store local` or `store serve` in a terminal of its own.
 
 Usage:
   dashboard start local [--port N]
-      serve factory/ on 127.0.0.1 (default port 8000), this machine's jobs
+      run `store local` on 127.0.0.1 (default port 8000), this machine's jobs
   dashboard start remote [--port N]
       run `store serve` on 127.0.0.1 (default port 8001), the state branch
       named by FACTORY_STATE_BRANCH
@@ -179,11 +179,7 @@ def start(kind, port):
         print(f"dashboard: port {port} is in use by another program; nothing started", file=sys.stderr)
         return 1
     log = log_path(port)
-    if kind == "local":
-        command = [sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1",
-                   "--directory", str(FACTORY)]
-    else:
-        command = [sys.executable, str(STORE), "serve", "--port", str(port)]
+    command = [sys.executable, str(STORE), "local" if kind == "local" else "serve", "--port", str(port)]
     with open(log, "wb") as out:
         proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                                 start_new_session=True)
@@ -253,7 +249,7 @@ def parse_port(text):
 def main(argv):
     if os.name == "nt":
         print("dashboard: needs `ps`, which Windows doesn't have; run "
-              "`python -m http.server 8000 --bind 127.0.0.1 --directory factory` in a terminal of its own instead",
+              "`python factory/bin/store local` in a terminal of its own instead",
               file=sys.stderr)
         return 1
     if argv == ["stop"]:

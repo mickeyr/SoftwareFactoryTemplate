@@ -5,22 +5,26 @@
 They make no network call and run no real gh. Publishing and the live view
 run real git against `Remote`, a bare repository in a temporary folder standing
 in for origin, and the timeout tests put a `git` on PATH whose ls-remote or
-fetch hangs. `ServeTest` runs `store serve` as a process of its own.
+fetch hangs. `ServeTest` runs `store serve` as a process of its own; `HandlerTest`
+runs the request handler both dashboards serve through in a server of its own.
 """
 
 import contextlib
+import functools
 import importlib.machinery
 import importlib.util
 import io
 import http.client
 import json
 import os
+import re
 import select
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -888,6 +892,66 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(list(self.tmp.iterdir()), [])
         with socket.socket() as s:
             s.bind(("127.0.0.1", port))
+
+
+class HandlerTest(unittest.TestCase):
+    """`store.Handler` in a server of its own, on a tree with the files the
+    dashboard reads beside ones it must not serve."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        for path in ["dashboard.html", "config.json", "bin/job", "jobs/.dashboard-8000.json", "jobs/.store.git/HEAD",
+                     "jobs/001-a/job.json", "jobs/001-a/issue.md", "jobs/001-a/notes.txt",
+                     "jobs/001-a/round-1/checks.md"]:
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text(path)
+        server = store.Server(("127.0.0.1", 0), functools.partial(store.Handler, directory=str(root)))
+        self.port = server.server_port
+        self.host = f"127.0.0.1:{self.port}"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+    def get(self, path, host):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.putrequest("GET", path, skip_host=True)
+            if host is not None:
+                conn.putheader("Host", host)
+            conn.endheaders()
+            res = conn.getresponse()
+            return res.status, res.read().decode()
+        finally:
+            conn.close()
+
+    def links(self, path):
+        status, body = self.get(path, self.host)
+        self.assertEqual(status, 200, path)
+        return re.findall(r'href="([^"]*)"', body)
+
+    def test_a_foreign_host_is_refused(self):
+        for host in [None, "", "evil.example", f"evil.example:{self.port}", "127.0.0.1", f"127.0.0.1:{self.port}0",
+                     f"localhost.evil.example:{self.port}"]:
+            self.assertEqual(self.get("/dashboard.html", host)[0], 403, host)
+            self.assertEqual(self.get("/jobs/001-a/job.json", host)[0], 403, host)
+
+    def test_this_machine_on_this_port_gets_the_page(self):
+        for host in [f"127.0.0.1:{self.port}", f"localhost:{self.port}", f"LocalHost:{self.port}"]:
+            self.assertEqual(self.get("/dashboard.html", host), (200, "dashboard.html"), host)
+
+    def test_only_what_the_page_reads_is_served(self):
+        for path in ["/jobs/001-a/job.json", "/jobs/001-a/issue.md", "/jobs/001-a/round-1/checks.md",
+                     "/dashboard.html?x=1"]:
+            self.assertEqual(self.get(path, self.host), (200, path[1:].split("?")[0]), path)
+        for path in ["/", "/config.json", "/bin/", "/bin/job", "/jobs/.dashboard-8000.json", "/jobs/.store.git/HEAD",
+                     "/jobs/001-a/notes.txt", "/jobs/001-a", "/jobs/001-a/../../config.json",
+                     "/jobs/001-a/%2e%2e/%2e%2e/config.json", "/live.json"]:
+            self.assertEqual(self.get(path, self.host)[0], 404, path)
+        self.assertEqual(self.links("/jobs/"), ["001-a/"])
+        self.assertEqual(self.links("/jobs/001-a/"), ["issue.md", "job.json", "round-1/"])
+        self.assertEqual(self.links("/jobs/001-a/round-1/"), ["checks.md"])
 
 
 if __name__ == "__main__":

@@ -40,10 +40,10 @@ def connects(port):
         return False
 
 
-def get(port, path):
+def get(port, path, host=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
-        conn.request("GET", path)
+        conn.request("GET", path, headers={"Host": host} if host else {})
         res = conn.getresponse()
         return res.status, res.read()
     finally:
@@ -138,8 +138,9 @@ class DashboardTest(unittest.TestCase):
         status, listing = get(port, "/jobs/")
         self.assertEqual(status, 200)
         links = re.findall(r'href="([^"]*)"', listing.decode())
-        self.assertIn(".dashboard-%d.json" % port, links)
-        self.assertEqual([link for link in links if link.endswith("/")], ["001-a/"])
+        self.assertEqual(links, ["001-a/"])
+        self.assertEqual(get(port, "/bin/dashboard")[0], 404)
+        self.assertEqual(get(port, "/dashboard.html", host=f"evil.example:{port}")[0], 403)
         self.assertEqual(os.getsid(self.record(port)["pid"]), self.record(port)["pid"])
 
     def test_start_twice_starts_one(self):
