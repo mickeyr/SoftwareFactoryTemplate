@@ -84,6 +84,13 @@ From `<template>/template/` (always — the shared factory engine):
 factory/config.json
 factory/checks.sh
 factory/dashboard.html
+factory/dashboard/styles.css
+factory/dashboard/api.js
+factory/dashboard/state.js
+factory/dashboard/markdown.js
+factory/dashboard/pipeline.js
+factory/dashboard/inspector.js
+factory/dashboard/app.js
 factory/bin/job
 factory/bin/gate
 factory/bin/route
@@ -557,6 +564,13 @@ whichever of `.agents/` and `.claude/` the repository has installed):
 .agents/skills/factory/SKILL.md   (if .agents/ is installed)
 .claude/skills/factory/SKILL.md   (if .claude/ is installed)
 factory/dashboard.html
+factory/dashboard/styles.css
+factory/dashboard/api.js
+factory/dashboard/state.js
+factory/dashboard/markdown.js
+factory/dashboard/pipeline.js
+factory/dashboard/inspector.js
+factory/dashboard/app.js
 factory/bin/job
 factory/bin/gate
 factory/bin/route
