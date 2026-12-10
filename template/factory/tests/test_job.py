@@ -3958,5 +3958,155 @@ class CopilotRoundTest(JobFilesTest):
         self.assertIsNotNone(datetime_value.tzinfo)
 
 
+class ApproveTest(JobFilesTest):
+    """`job approve`: direct forge merge for a needs-human job's open PR."""
+
+    SHA = "a" * 40
+    OTHER_SHA = "b" * 40
+
+    def setUp(self):
+        super().setUp()
+        os.environ.pop("CLAUDE_CODE_REMOTE", None)
+        self.addCleanup(UpdateTest.close_locks)
+
+    def make_job(self, **fields):
+        return super().make_job(**{"stage": "needs-human", "pr": 7, **fields})
+
+    def run_approve(self, argv):
+        return UpdateTest.update(self, ["approve", *argv])
+
+    def saved(self, job_id="001-x"):
+        return json.loads((job.job_dir(job_id) / "job.json").read_text())
+
+    def test_approves_needs_human_open_pr_and_merges(self):
+        self.make_job()
+        pr_open = {"number": 7, "state": "open", "merged": False, "draft": False,
+                   "title": "Add x", "head": {"sha": self.SHA}}
+        pr_merged = {**pr_open, "state": "closed", "merged": True}
+        self.gh.answers["GET repos/o/r/pulls/7"] = iter([pr_open, pr_merged])
+
+        code, out, err = self.run_approve(["001-x", "--sha", self.SHA.upper(), "--json"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {
+            "id": "001-x", "pr": 7, "sha": self.SHA,
+            "merged": True, "already_merged": False, "stage": "merged",
+        })
+        self.assertIn(["api", "repos/o/r/pulls/7/merge", "-X", "PUT",
+                       "-f", "merge_method=squash", "-f", f"sha={self.SHA}"], self.gh.calls)
+        self.assertIn("DELETE repos/o/r/issues/5/labels/factory%3Aneeds-human", self.gh.keys())
+        self.assertIn(["git", "push", "origin", "--delete", "factory/001-x"], self.runs)
+        self.assertEqual(self.saved()["stage"], "merged")
+
+    def test_marks_draft_pr_ready_before_merging(self):
+        with self.subTest("github draft"):
+            self.make_job(id="001-x", issue=5, branch="factory/001-x")
+            pr_draft = {"number": 7, "state": "open", "merged": False, "draft": True,
+                        "title": "Add x", "head": {"sha": self.SHA}}
+            pr_merged = {**pr_draft, "state": "closed", "merged": True, "draft": False}
+            self.gh.answers["GET repos/o/r/pulls/7"] = iter([pr_draft, pr_draft, pr_merged])
+
+            code, _, err = self.run_approve(["001-x"])
+            self.assertEqual(code, 0, err)
+            keys = self.gh.keys()
+            self.assertIn("pr ready", keys)
+            self.assertIn("PUT repos/o/r/pulls/7/merge", keys)
+            self.assertLess(keys.index("pr ready"), keys.index("PUT repos/o/r/pulls/7/merge"))
+            self.assertEqual(self.saved("001-x")["stage"], "merged")
+
+        with self.subTest("gitea WIP title"):
+            self.make_job(id="002-y", issue=6, branch="factory/002-y", pr=8)
+            replace(self, GITEA=True, FORGE={"type": "gitea", "url": "https://gitea.example"})
+            os.environ[job.gitea.TOKEN_ENV] = "secret"
+            pr_wip = {"number": 8, "state": "open", "merged": False, "draft": False,
+                      "title": "WIP: Add y", "head": {"sha": self.SHA}}
+            pr_merged = {**pr_wip, "state": "closed", "merged": True, "title": "Add y"}
+            pr_reads = iter([pr_wip, pr_wip, pr_merged])
+            gitea_calls = []
+
+            def fake_request(url, method, path, body=None):
+                gitea_calls.append((method, path, body))
+                if method == "GET" and path == "repos/o/r/pulls/8":
+                    return next(pr_reads)
+                if method == "GET" and path.startswith("repos/o/r/labels?"):
+                    return [{"id": 12, "name": "factory:needs-human"}]
+                return {}
+
+            with mock.patch.object(job.gitea, "request", side_effect=fake_request):
+                code, _, err = self.run_approve(["002-y"])
+            self.assertEqual(code, 0, err)
+            actions = [(m, p, b) for m, p, b in gitea_calls if m != "GET"]
+            self.assertIn(("PATCH", "repos/o/r/pulls/8", {"title": "Add y"}), actions)
+            self.assertIn(("POST", "repos/o/r/pulls/8/merge",
+                           {"Do": "squash", "head_commit_id": self.SHA}), actions)
+            patch_idx = actions.index(("PATCH", "repos/o/r/pulls/8", {"title": "Add y"}))
+            merge_idx = actions.index(("POST", "repos/o/r/pulls/8/merge",
+                                       {"Do": "squash", "head_commit_id": self.SHA}))
+            self.assertLess(patch_idx, merge_idx)
+            self.assertEqual(self.saved("002-y")["stage"], "merged")
+
+    def test_sha_pin_mismatch_refuses_without_merging(self):
+        self.make_job()
+        self.gh.answers["GET repos/o/r/pulls/7"] = {
+            "number": 7, "state": "open", "merged": False, "draft": False,
+            "title": "Add x", "head": {"sha": self.SHA},
+        }
+        code, _, err = self.run_approve(["001-x", "--sha", self.OTHER_SHA])
+        self.assertNotEqual(code, 0)
+        self.assertIn(self.OTHER_SHA, err)
+        self.assertIn(self.SHA, err)
+        self.assertNotIn("PUT repos/o/r/pulls/7/merge", self.gh.keys())
+        self.assertNotIn(["git", "push", "origin", "--delete", "factory/001-x"], self.runs)
+        self.assertEqual(self.saved()["stage"], "needs-human")
+
+    def test_already_merged_pr_advances_to_merged(self):
+        self.make_job()
+        self.gh.answers["GET repos/o/r/pulls/7"] = {
+            "number": 7, "state": "closed", "merged": True, "draft": False,
+            "title": "Add x", "head": {"sha": self.SHA},
+        }
+        code, out, err = self.run_approve(["001-x", "--json"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {
+            "id": "001-x", "pr": 7, "sha": self.SHA,
+            "merged": True, "already_merged": True, "stage": "merged",
+        })
+        self.assertNotIn("PUT repos/o/r/pulls/7/merge", self.gh.keys())
+        self.assertNotIn(["git", "push", "origin", "--delete", "factory/001-x"], self.runs)
+        self.assertIn("DELETE repos/o/r/issues/5/labels/factory%3Aneeds-human", self.gh.keys())
+        self.assertEqual(self.saved()["stage"], "merged")
+
+    def test_refuses_non_needs_human_or_missing_pr_or_closed_pr(self):
+        with self.subTest("wrong stage"):
+            self.make_job(id="001-x", issue=5, branch="factory/001-x", stage="approve", pr=7)
+            code, _, err = self.run_approve(["001-x"])
+            self.assertNotEqual(code, 0)
+            self.assertIn("is in approve, not needs-human", err)
+            self.assertNotIn("PUT repos/o/r/pulls/7/merge", self.gh.keys())
+
+        with self.subTest("missing pr"):
+            self.make_job(id="002-y", issue=6, branch="factory/002-y", stage="needs-human", pr=None)
+            code, _, err = self.run_approve(["002-y"])
+            self.assertNotEqual(code, 0)
+            self.assertIn("has no pull request", err)
+
+        with self.subTest("closed unmerged pr"):
+            self.make_job(id="003-z", issue=7, branch="factory/003-z", stage="needs-human", pr=9)
+            self.gh.answers["GET repos/o/r/pulls/9"] = {
+                "number": 9, "state": "closed", "merged": False, "draft": False,
+                "title": "Add z", "head": {"sha": self.SHA},
+            }
+            code, _, err = self.run_approve(["003-z"])
+            self.assertNotEqual(code, 0)
+            self.assertIn("is closed, not open", err)
+            self.assertNotIn("PUT repos/o/r/pulls/9/merge", self.gh.keys())
+
+        with self.subTest("invalid sha flag"):
+            self.make_job(id="004-w", issue=8, branch="factory/004-w", stage="needs-human", pr=10)
+            code, _, err = self.run_approve(["004-w", "--sha", "not-a-sha"])
+            self.assertNotEqual(code, 0)
+            self.assertIn("invalid expected SHA", err)
+            self.assertNotIn("GET repos/o/r/pulls/10", self.gh.keys())
+
+
 if __name__ == "__main__":
     unittest.main()
