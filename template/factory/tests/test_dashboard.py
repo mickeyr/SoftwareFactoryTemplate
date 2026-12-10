@@ -59,7 +59,7 @@ class DashboardTest(unittest.TestCase):
         self.outer = Path(tmp.name).resolve()
         self.factory = self.outer / "factory"
         (self.factory / "bin").mkdir(parents=True)
-        for name in ["bin/dashboard", "bin/store", "bin/portable.py", "dashboard.html"]:
+        for name in ["bin/dashboard", "bin/store", "bin/dashboard_api.py", "bin/portable.py", "dashboard.html"]:
             shutil.copy2(FACTORY / name, self.factory / name)
         if (FACTORY / "dashboard").is_dir():
             shutil.copytree(FACTORY / "dashboard", self.factory / "dashboard")
@@ -125,6 +125,7 @@ class DashboardTest(unittest.TestCase):
         status, page = get(port, "/dashboard.html")
         self.assertEqual(status, 200)
         self.assertEqual(page, (FACTORY / "dashboard.html").read_bytes())
+        self.assertEqual(get(port, "/api/capabilities")[0], 404)
         record = self.record(port)
         self.assertEqual((record["port"], record["kind"], record["branch"], record["log"]),
                          (port, "remote", BRANCH, str(log)))
@@ -148,6 +149,11 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(links, ["001-a/"])
         self.assertEqual(get(port, "/bin/dashboard")[0], 404)
         self.assertEqual(get(port, "/dashboard.html", host=f"evil.example:{port}")[0], 403)
+        cap_status, cap_body = get(port, "/api/capabilities")
+        self.assertEqual(cap_status, 200)
+        caps = json.loads(cap_body)
+        self.assertTrue(caps["writable"])
+        self.assertTrue(caps["csrf_token"])
         self.assertEqual(os.getsid(self.record(port)["pid"]), self.record(port)["pid"])
 
     def test_start_twice_starts_one(self):
