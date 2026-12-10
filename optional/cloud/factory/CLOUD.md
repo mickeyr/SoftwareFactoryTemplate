@@ -1,12 +1,40 @@
-# Running the factory in a Claude Code cloud session
+# Running the factory in a cloud or remote session
 
-How to set up a [Claude Code cloud environment](https://code.claude.com/docs/en/cloud-environments)
-so cloud sessions (claude.ai/code, the Claude apps, `claude --cloud`) can build
-and test this repository and run `/factory run`.
+How to set up a cloud environment so remote sessions can build and test this
+repository and run `/factory run` — either in **Antigravity Remote Agents** or
+in a [Claude Code cloud environment](https://code.claude.com/docs/en/cloud-environments).
 
-A cloud session runs in a fresh Ubuntu 24.04 VM with the repository cloned and
-common toolchains installed. Whatever this repository needs beyond those comes
-from the two scripts below.
+## Antigravity Remote Agents
+
+Antigravity Remote Agents (web at [antigravity.google.com](https://antigravity.google.com),
+the Antigravity App's **Remote** runtime selector, or `agy --remote-agent`)
+automatically load repository `AGENTS.md`, `GEMINI.md`, `.agents/skills/`, and
+`.agents/agents/`.
+
+1. Create a Remote project and attach this GitHub repository under
+   **Project Settings** → **Resources**.
+2. Commit `.agents/environment.json` with an `"install"` command that installs
+   this repository's toolchain and dependencies (or run `/env-setup` in a
+   remote chat to generate and verify it).
+3. Under **Project Settings** → **Environment** → **Environment variables**,
+   add:
+   ```text
+   FACTORY_STATE_BRANCH=factory-state
+   ```
+   (Plain variable, not a secret. Do not put secrets in
+   `.agents/environment.json`; use **Network secrets** instead.)
+4. Start a remote conversation and verify with
+   `Run bash factory/checks.sh and report the result.`, then run `/factory run`.
+5. Follow the run from your own machine with
+   `FACTORY_STATE_BRANCH=factory-state factory/bin/store serve` and
+   http://127.0.0.1:8001/dashboard.html.
+
+## Claude Code cloud sessions
+
+A Claude Code cloud session (claude.ai/code, the Claude apps, `claude --cloud`)
+runs in a fresh Ubuntu 24.04 VM with the repository cloned and common
+toolchains installed. Whatever this repository needs beyond those comes from
+the two scripts below.
 
 ## The pieces
 
@@ -68,7 +96,8 @@ The factory already handles each of these; they matter when you change it.
   `git clone` and `raw.githubusercontent.com` work; `gh api repos/<other>/...`
   and `github.com/<other>/releases/...` return 403. Dependency update jobs read
   release notes through the routes that work
-  (`.claude/agents/spec-writer.md`, `## Dependency update jobs`).
+  (`.claude/agents/spec-writer.md` / `.agents/agents/spec-writer.md`,
+  `## Dependency update jobs`).
 - **Job state.** `factory/jobs/` dies with the session. With
   `FACTORY_STATE_BRANCH` set, every save in `factory/bin/job` publishes the
   job's `job.json`, top-level `*.md` and `round-<N>/*.md` to that branch

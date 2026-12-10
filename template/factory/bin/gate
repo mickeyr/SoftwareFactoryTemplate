@@ -10,7 +10,8 @@ Usage:
   gate <job-id> --integration    run config.json's `integration.command` for the branch's
                                  changed integration test files; exit 0 on pass or skip,
                                  1 on failure
-  gate --hook                    builder Stop hook: run the checks once, exit 2 on failure
+  gate --hook                    builder Stop hook (Claude Code or Antigravity): run the checks once;
+                                 block stop on failure
 
 The gate runs the main checkout's factory/checks.sh inside the job's worktree,
 so a branch can't change the checks it is judged by. It also fails when the
@@ -433,30 +434,78 @@ def integration_only(job_id):
     sys.exit(0 if ok else 1)
 
 
+def antigravity_prompt(path):
+    """First USER_INPUT content from an Antigravity transcript.jsonl, or None."""
+    try:
+        with Path(path).expanduser().open(encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(entry, dict) and entry.get("type") == "USER_INPUT" and isinstance(entry.get("content"), str):
+                    return entry["content"]
+    except OSError:
+        return None
+    return None
+
+
 def hook():
     event = json.load(sys.stdin)
-    if event.get("stop_hook_active"):
-        sys.exit(0)  # one nudge per stop; the gate decides
-    with open(Path(event["agent_transcript_path"]).expanduser()) as f:
-        content = json.loads(f.readline())["message"]["content"]
-    prompt = content if isinstance(content, str) else " ".join(b.get("text", "") for b in content)
-    job_id = prompt.split("Job: ", 1)[1].split(".", 1)[0]
+    antigravity = "transcriptPath" in event or event.get("hookEventName") == "Stop"
+    if antigravity:
+        if event.get("continuationActive"):
+            print("{}")
+            sys.exit(0)  # one nudge per stop; the gate decides
+        reason = event.get("terminationReason")
+        if reason and reason != "NO_TOOL_CALL":
+            print("{}")
+            sys.exit(0)
+        transcript_path = event.get("transcriptPath")
+        prompt = antigravity_prompt(transcript_path) if transcript_path else None
+        if not prompt or "Job: " not in prompt or "Job folder: " not in prompt:
+            print("{}")
+            sys.exit(0)
+        job_id = prompt.split("Job: ", 1)[1].split(".", 1)[0].strip()
+        if not job_id or ("Build round " not in prompt and f"/{job_id}/builder/" not in prompt):
+            print("{}")
+            sys.exit(0)
+        if not (FACTORY / "jobs" / job_id / "job.json").is_file():
+            print("{}")
+            sys.exit(0)
+    else:
+        if event.get("stop_hook_active"):
+            sys.exit(0)  # one nudge per stop; the gate decides
+        with open(Path(event["agent_transcript_path"]).expanduser()) as f:
+            content = json.loads(f.readline())["message"]["content"]
+        prompt = content if isinstance(content, str) else " ".join(b.get("text", "") for b in content)
+        job_id = prompt.split("Job: ", 1)[1].split(".", 1)[0]
     worktree = load_job(job_id)["worktree"]
     lock_worktree(worktree, "--hook")
     code, log, _ = run_checks(worktree)
     foreign = foreign_worktrees(worktree, log)
     if foreign:
-        print(f"factory/checks.sh output in your worktree (exit {code}) named another job's worktree, so the "
-              "gate will reject this build:\n" + "\n".join(foreign_lines(foreign))
-              + f"\n\nRerun `factory/bin/gate {job_id} --checks` until it passes without naming another "
-              "worktree, or write STATUS: BLOCKED in build.md if it keeps happening.", file=sys.stderr)
+        msg = (f"factory/checks.sh output in your worktree (exit {code}) named another job's worktree, so the "
+               "gate will reject this build:\n" + "\n".join(foreign_lines(foreign))
+               + f"\n\nRerun `factory/bin/gate {job_id} --checks` until it passes without naming another "
+               "worktree, or write STATUS: BLOCKED in build.md if it keeps happening.")
+        if antigravity:
+            print(json.dumps({"decision": "continue", "reason": msg}))
+            sys.exit(0)
+        print(msg, file=sys.stderr)
         sys.exit(2)
     if code != 0:
         tail = "\n".join(log.rstrip().splitlines()[-40:])
-        print(f"factory/checks.sh fails in your worktree (exit {code}). The gate will reject this "
-              f"build. Fix it, or write STATUS: BLOCKED in build.md if you can't.\n\n{tail}",
-              file=sys.stderr)
+        msg = (f"factory/checks.sh fails in your worktree (exit {code}). The gate will reject this "
+               f"build. Fix it, or write STATUS: BLOCKED in build.md if you can't.\n\n{tail}")
+        if antigravity:
+            print(json.dumps({"decision": "continue", "reason": msg}))
+            sys.exit(0)
+        print(msg, file=sys.stderr)
         sys.exit(2)
+    if antigravity:
+        print("{}")
+        sys.exit(0)
 
 
 def main(argv):

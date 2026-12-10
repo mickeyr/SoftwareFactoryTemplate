@@ -1,0 +1,11 @@
+{
+  "factory-builder-gate": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ../factory/bin/gate --hook",
+        "timeout": 300
+      }
+    ]
+  }
+}

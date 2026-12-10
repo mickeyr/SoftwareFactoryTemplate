@@ -1,8 +1,9 @@
 # Software factory template
 
-A Claude Code software factory you install into a repository: `/factory run`
-builds every open issue labeled `factory`, on GitHub or Gitea, through
-intake → spec → build → gate → review → approve, one pull request per issue.
+A software factory you install into a repository for **Antigravity** (App, CLI,
+IDE, Remote Agents) and/or **Claude Code**: `/factory run` builds every open
+issue labeled `factory`, on GitHub or Gitea, through intake → spec → build →
+gate → review → approve, one pull request per issue.
 
 ## How a job runs
 
@@ -63,20 +64,22 @@ flowchart LR
 
 ## Install
 
-In the repository you want the factory in, tell Claude Code:
+In the repository you want the factory in, tell Antigravity or Claude Code:
 
 ```text
 Install the software factory by following /path/to/factory-template/INSTALL.md
 ```
 
 That document is the whole install; there is nothing to run by hand. The agent
-copies the files, fills every `ADAPT:` placeholder (the project description,
-security hot spots, design system, users, testing rules, always-human areas),
-writes `factory/checks.sh`, sets up the integration tests and
-`factory/config.json`, creates the labels, verifies and commits. It asks
+copies the files for the harness(es) you use (Antigravity under `.agents/`,
+Claude Code under `.claude/`, or both), fills every `ADAPT:` placeholder (the
+project description, security hot spots, design system, users, testing rules,
+always-human areas), writes `factory/checks.sh`, sets up the integration tests
+and `factory/config.json`, creates the labels, verifies and commits. It asks
 which of these you want; each is off unless you say yes:
 
-- **cloud**: run the factory in Claude Code cloud sessions (GitHub).
+- **cloud**: run the factory in Antigravity Remote Agents or Claude Code cloud
+  sessions (GitHub).
 - **dependabot**: have the factory build Dependabot's PRs (GitHub).
 - **Copilot review**: Copilot reviews medium- and high-risk PRs, and a
   medium-risk PR merges only on a clean review (GitHub, with Copilot code
@@ -85,23 +88,23 @@ which of these you want; each is off unless you say yes:
   Projects project and may need to grant `gh` the `project` scope; on Gitea
   it creates priority labels and can create sprint milestones.
 - **No inline comments**: the gate fails code that adds them, and a hook
-  stops Claude Code writing them in the repository.
+  stops Antigravity and Claude Code writing them in the repository.
 
 It ends by telling you what is left for you to do for each one you chose.
 
 To upgrade an installed factory, say `Upgrade the software factory following
 /path/to/factory-template/INSTALL.md`. It replaces the engine (`factory/bin`,
-`factory/tests`, the dashboard, the skill), keeps what the repo adapted, and
-asks about features added since the install.
+`factory/tests`, the dashboard, the skill, and `.agents/hooks.json`), keeps
+what the repo adapted, and asks about features added since the install.
 
 ## Platforms
 
 Linux, macOS and Windows. The scripts are Python 3.10+ with only the standard
 library; `factory/bin/portable.py` holds what differs between platforms (file
 locks, stopping a process tree, finding bash, text encoding). On Windows the
-factory needs Git for Windows: Claude Code runs its commands in Git Bash, and
-`factory/checks.sh` runs there too. Integration tests need no shell; their
-command is set per platform in `factory/config.json`.
+factory needs Git for Windows: `factory/checks.sh` runs in Git Bash.
+Integration tests need no shell; their command is set per platform in
+`factory/config.json`.
 
 ## GitHub or Gitea
 
@@ -120,26 +123,38 @@ cloud sets need GitHub.
 
 ## Layout
 
-| Path                                       | What                                                                               |
-| ------------------------------------------ | ---------------------------------------------------------------------------------- |
-| `template/.claude/skills/factory/SKILL.md` | The orchestrator: the session that runs `/factory`                                 |
-| `template/.claude/agents/`                 | intake, spec-writer, builder, four reviewers, approver                             |
-| `template/factory/bin/job`                 | The only writer of job state; every GitHub or Gitea call                           |
-| `template/factory/bin/gate`                | The deterministic gate: `checks.sh`, protected paths, integration tests            |
-| `template/factory/bin/route`               | Risk and surfaces → reviewers, their models and the builder's model                |
-| `template/factory/bin/store`               | Publishes job state to a branch; serves the remote dashboard                       |
-| `template/factory/bin/dashboard`           | Starts the local or remote dashboard in the background, and stops them             |
-| `template/factory/bin/inline-comments`     | Lists inline comments a branch adds; the gate's optional no-comments check         |
-| `template/factory/bin/portable.py`         | What differs between Linux, macOS and Windows                                      |
-| `template/factory/bin/gitea.py`            | Gitea and Forgejo, answered in the shape of GitHub's API                           |
-| `template/factory/checks.sh`               | Placeholder for the repo's checks                                                  |
-| `template/factory/config.json`             | Concurrency, rounds, labels, models by risk, Copilot, board, prices                |
-| `template/factory/tests/`                  | The factory's own tests (stdlib `unittest`)                                        |
-| `optional/cloud/`                          | Claude Code cloud environment: setup script, SessionStart hook, `factory/CLOUD.md` |
-| `optional/dependabot/`                     | Workflow that opens one `factory` issue per Dependabot PR                          |
+| Path                                       | What                                                                                       |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------ |
+| `template/.agents/skills/factory/SKILL.md` | The Antigravity orchestrator: the session that runs `/factory`                             |
+| `template/.agents/agents/`                 | Antigravity custom subagents: intake, spec-writer, builder, four reviewers, approver       |
+| `template/.agents/hooks.json`              | Antigravity `Stop` hook that runs `factory/bin/gate --hook` for the builder                |
+| `template/.claude/skills/factory/SKILL.md` | The Claude Code orchestrator: the session that runs `/factory`                             |
+| `template/.claude/agents/`                 | Claude Code subagents: intake, spec-writer, builder, four reviewers, approver              |
+| `template/factory/bin/job`                 | The only writer of job state; every GitHub or Gitea call; reads Claude & AGY transcripts   |
+| `template/factory/bin/gate`                | The deterministic gate: `checks.sh`, protected paths, integration tests, Stop hooks        |
+| `template/factory/bin/route`               | Risk and surfaces → reviewers, their models, the builder's model, and Antigravity tiers    |
+| `template/factory/bin/store`               | Publishes job state to a branch; serves the remote dashboard                               |
+| `template/factory/bin/dashboard`           | Starts the local or remote dashboard in the background, and stops them                     |
+| `template/factory/bin/inline-comments`     | Lists inline comments a branch adds; the gate's optional no-comments check                 |
+| `template/factory/bin/inline-comments-hook`| Optional Antigravity & Claude Code hook that refuses added inline comments                 |
+| `template/factory/bin/portable.py`         | What differs between Linux, macOS and Windows                                              |
+| `template/factory/bin/gitea.py`            | Gitea and Forgejo, answered in the shape of GitHub's API                                   |
+| `template/factory/checks.sh`               | Placeholder for the repo's checks                                                          |
+| `template/factory/config.json`             | Concurrency, rounds, labels, models by risk, Antigravity routing, Copilot, board, prices   |
+| `template/factory/tests/`                  | The factory's own tests (stdlib `unittest`)                                                |
+| `optional/cloud/`                          | Cloud/remote environments: Antigravity `.agents/environment.json`, Claude setup & `CLOUD.md` |
+| `optional/dependabot/`                     | Workflow that opens one `factory` issue per Dependabot PR                                  |
 
 ## What's Included
 
+- **Dynamic Antigravity routing.** In `factory/config.json`, the `antigravity`
+  section sets `intake`'s default tier (`inherit`, adjustable to `pro`) and
+  dynamically routes `spec-writer`, `builder`, `approver`, and every reviewer
+  by risk (`low`, `medium`, `high`) and surface (`ui`, `security`) across
+  Antigravity's `flash`, `inherit`, and `pro` tiers.
+- **Browser verification.** In Antigravity, `builder`, `reviewer-ux`, and
+  `reviewer-ui` prefer Antigravity's built-in `browser` subagent when
+  available, falling back to `agent-browser` CLI and pre-installed Playwright.
 - **Cloud sessions.** Every GitHub call is `gh api` on a REST path, because
   cloud sessions refuse GraphQL. Reviewers and the builder use the
   pre-installed Playwright when `agent-browser` isn't there. The gate starts
@@ -186,16 +201,16 @@ cloud sets need GitHub.
   Copilot comments back to the builder (`copilot.fix_rounds`).
 - **No inline comments (optional).** With `inline_comments` on, the gate fails
   a branch that adds an inline comment in C#, Terraform, Python, a Dockerfile,
-  YAML or shell, and a Claude Code hook stops them being written.
+  YAML or shell, and an Antigravity / Claude Code hook stops them being written.
 - **Board (optional).** With `board.enabled`, priorities and sprints decide
   what starts next: the current sprint first, then the highest priority, and
   never a deferred one. Intake rates each issue, and `job board` lists, sets
   and rolls sprints. On GitHub it is a Projects project (priority, iteration
   and status fields, through the REST API, not the GraphQL API that cloud
   sessions refuse); on Gitea, priority labels and milestones.
-- **Costs.** `job summary` finds a job's cost in the subagent transcripts of
-  every Claude Code project folder, and says `unknown` when none is on the
-  machine.
+- **Costs.** `job summary` finds a job's cost in subagent transcripts across
+  every Claude Code project folder and Antigravity brain folder, and says
+  `unknown` when none is on the machine.
 - **Dashboards in the background.** `factory/bin/dashboard start local` (or
   `start remote`) keeps serving after the terminal closes; `stop` ends them
   all. Linux and macOS.

@@ -22,27 +22,34 @@ Stop and tell the user if any of these fail:
   - **Gitea**: the environment variable `GITEA_TOKEN` holds an access token of
     a user who can push to it, with read and write on issues and on the
     repository and read on the user. The user creates it in Gitea under
-    Settings → Applications and sets it in the shell that starts Claude Code;
+    Settings → Applications and sets it in the shell or environment that starts
+    Antigravity or Claude Code;
     never write it into a file in the repository. Check it with
     `curl -fsS -H "Authorization: token $GITEA_TOKEN" <url>/api/v1/user`,
     where `<url>` is the address people open in a browser.
 - Its default branch exists on `origin` (`git ls-remote --symref origin HEAD`).
-- `claude --version` is 2.1.257 or later.
+- Check the agent runtime(s) being installed:
+  - **Antigravity**: Antigravity App, Antigravity IDE, or Antigravity CLI (`agy --version`).
+  - **Claude Code**: `claude --version` is 2.1.257 or later.
 - `python3 --version` is 3.10 or later. The scripts use only the standard
   library.
-- On Windows: Git for Windows is installed (`bash --version` answers in the
-  shell Claude Code uses), and `python3` runs there. The agents start the
-  scripts as `factory/bin/job ...`, which Git Bash runs through `python3`. A
-  python.org install has only `python.exe`: have the user install Python from
-  the Microsoft Store, or copy `python.exe` to `python3.exe` beside it.
+- On Windows: Git for Windows is installed (`bash --version` answers), and
+  `python3` runs there. `factory/checks.sh` runs in Git Bash, and the scripts
+  run through `python3`. A python.org install has only `python.exe`: have the
+  user install Python from the Microsoft Store, or copy `python.exe` to
+  `python3.exe` beside it.
 
 ## 1. Ask, then copy
 
 Ask the user, in one message, about each of these they haven't already
-answered. Each is off unless they say yes; say so, so "no answer" is a choice.
+answered. Each optional feature is off unless they say yes; say so, so "no
+answer" is a choice.
 
-- **cloud** (a set of files): they want to run the factory in Claude Code
-  cloud sessions. GitHub only.
+- **Runtime(s)**: **Antigravity** (`.agents/`), **Claude Code** (`.claude/`),
+  or **both**. If only one is obvious from how they're running this install and
+  they didn't ask for both, install that one (or both if the team uses both).
+- **cloud** (a set of files): they want to run the factory in Antigravity
+  Remote Agents or Claude Code cloud sessions. GitHub only.
 - **dependabot** (a set of files): the repo uses Dependabot and they want its
   PRs built by the factory. GitHub only.
 - **Copilot review**: GitHub Copilot reviews the PR of every medium- and
@@ -58,7 +65,7 @@ answered. Each is off unless they say yes; say so, so "no answer" is a choice.
   `P1`, `P2`), and which of them, if any, the factory should never start.
 - **No inline comments**: the factory's code carries no inline comments, the
   gate fails a branch that adds one in C#, Terraform, Python, a Dockerfile,
-  YAML or shell, and a Claude Code hook stops Claude writing them.
+  YAML or shell, and a hook stops Antigravity / Claude Code writing them.
 
 On Gitea, skip cloud, dependabot and Copilot without asking. Step 2 sets up
 each feature they chose.
@@ -68,20 +75,12 @@ creating folders as needed. The source path is the set's folder plus the
 path: `<template>/template/factory/bin/job` goes to `factory/bin/job`.
 
 Before copying anything, check every destination. If one exists (other than
-`.claude/settings.json`), copy nothing, show the user the clashes and ask.
+`.agents/hooks.json` or `.claude/settings.json`), copy nothing, show the user
+the clashes and ask.
 
-From `<template>/template/` (always):
+From `<template>/template/` (always — the shared factory engine):
 
 ```
-.claude/skills/factory/SKILL.md
-.claude/agents/intake.md
-.claude/agents/spec-writer.md
-.claude/agents/builder.md
-.claude/agents/reviewer-code.md
-.claude/agents/reviewer-security.md
-.claude/agents/reviewer-ux.md
-.claude/agents/reviewer-ui.md
-.claude/agents/approver.md
 factory/config.json
 factory/checks.sh
 factory/dashboard.html
@@ -106,12 +105,55 @@ factory/tests/test_portable.py
 factory/tests/test_gitea.py
 ```
 
+From `<template>/template/` (Antigravity):
+
+```
+.agents/hooks.json
+.agents/skills/factory/SKILL.md
+.agents/agents/intake.md
+.agents/agents/spec-writer.md
+.agents/agents/builder.md
+.agents/agents/reviewer-code.md
+.agents/agents/reviewer-security.md
+.agents/agents/reviewer-ux.md
+.agents/agents/reviewer-ui.md
+.agents/agents/approver.md
+```
+
+When the project already has an `.agents/hooks.json`, don't replace it: merge
+the template's `"factory-builder-gate"` entry into its top-level object.
+
+From `<template>/template/` (Claude Code):
+
+```
+.claude/skills/factory/SKILL.md
+.claude/agents/intake.md
+.claude/agents/spec-writer.md
+.claude/agents/builder.md
+.claude/agents/reviewer-code.md
+.claude/agents/reviewer-security.md
+.claude/agents/reviewer-ux.md
+.claude/agents/reviewer-ui.md
+.claude/agents/approver.md
+```
+
 From `<template>/optional/cloud/` (cloud only):
+
+```
+factory/CLOUD.md
+```
+
+Plus, for Antigravity:
+
+```
+.agents/environment.json
+```
+
+And for Claude Code:
 
 ```
 scripts/cloud/setup.sh
 scripts/cloud/session-start.sh
-factory/CLOUD.md
 .claude/settings.json
 ```
 
@@ -167,15 +209,16 @@ neither belongs in the repo. Everything you copied does. Then run
 Every placeholder is marked `ADAPT:`. List them:
 
 ```bash
-grep -rn 'ADAPT:' .claude factory scripts .github 2>/dev/null
+grep -rn 'ADAPT:' .agents .claude factory scripts .github 2>/dev/null
 ```
 
-Replace each with what it asks for, from the project's code, `AGENTS.md` or
-`CLAUDE.md`, and CI config, then delete the marker. Keep the agents' structure,
-file names, first-line formats and one-line replies as they are. Name real
-paths; don't invent areas the project doesn't have. Where a marker's subject
-doesn't exist in the project (no pages, say), say so in one sentence instead of
-leaving the placeholder.
+Replace each with what it asks for, from the project's code, `AGENTS.md`,
+`GEMINI.md` or `CLAUDE.md`, and CI config, then delete the marker. Keep the
+agents' structure, file names, first-line formats and one-line replies as they
+are. If both `.agents/` and `.claude/` are installed, apply the same project
+adaptations to both copies. Name real paths; don't invent areas the project
+doesn't have. Where a marker's subject doesn't exist in the project (no pages,
+say), say so in one sentence instead of leaving the placeholder.
 
 - `intake.md`: what the project is and where its UI lives.
 - `reviewer-security.md`: the project's hot spots.
@@ -261,10 +304,14 @@ project's CI config or docs and say they are unverified.
   it. They are fnmatch patterns, so `*` also matches `/`.
 - `ports`: move `base` if the project already uses ports 5100–5199.
 - Leave `concurrency`, `max_rounds`, `routing`, `surface_reviewers`,
-  `builder_models` and `prices_usd_per_mtok` as they are unless the user
-  asks. `routing` picks the code reviewer's model by risk, `builder_models` the
-  builder's, and a `surface_reviewers` entry is either `{reviewer: model}` for
-  every risk or `{risk: {reviewer: model}}`, as the security reviewer's is.
+  `builder_models`, `antigravity` and `prices_usd_per_mtok` as they are unless
+  the user asks. For Claude Code, `routing` picks the code reviewer's model by
+  risk, `builder_models` the builder's, and a `surface_reviewers` entry is
+  either `{reviewer: model}` for every risk or `{risk: {reviewer: model}}`, as
+  the security reviewer's is. Under `antigravity`, `intake` defaults to
+  `inherit` (set to `pro` if you run the orchestrator on a lighter model) and
+  `routing` / `surface_reviewers` dynamically assign `flash`, `inherit`, or
+  `pro` per role and risk level.
 - `copilot`, `board` and `inline_comments`: set as below for each feature
   the user chose in step 1, and leave the rest off.
 
@@ -308,26 +355,39 @@ start (`[]` for none).
   (`POST .../milestones` with `{"title": "<name>", "due_on": "<date>T23:59:59Z"}`);
   without one the factory ranks by priority alone.
 
-**No inline comments** (when chosen). Set `inline_comments` to `true`. Add the
-hook to `.claude/settings.json`, creating the file if there is none and merging
-into its `hooks` when there is (keep every hook already there, the cloud set's
-`SessionStart` one included):
+**No inline comments** (when chosen). Set `inline_comments` to `true`.
+Register `factory/bin/inline-comments-hook` for whichever runtime(s) are
+installed (keeping every existing hook):
 
-```json
-"hooks": {
-  "PostToolUse": [{"matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR\"/factory/bin/inline-comments-hook"}]}],
-  "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR\"/factory/bin/inline-comments-hook"}]}],
-  "Stop": [{"hooks": [{"type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR\"/factory/bin/inline-comments-hook"}]}],
-  "SubagentStop": [{"hooks": [{"type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR\"/factory/bin/inline-comments-hook"}]}]
-}
-```
+- For **Antigravity**, add a `"factory-inline-comments"` entry to
+  `.agents/hooks.json`:
 
-The rule then applies to everyone working in the repository with Claude Code,
-not only the factory: say so in the hand-over. Add a line to `AGENTS.md`'s
-Software factory section saying inline comments are not added.
+  ```json
+  "factory-inline-comments": {
+    "PostToolUse": [{"matcher": "edit_file|write_file", "hooks": [{"type": "command", "command": "python3 ../factory/bin/inline-comments-hook"}]}],
+    "PreToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "python3 ../factory/bin/inline-comments-hook"}]}],
+    "Stop": [{"type": "command", "command": "python3 ../factory/bin/inline-comments-hook"}]
+  }
+  ```
 
-**`AGENTS.md`** (or `CLAUDE.md`, whichever the project uses; create `AGENTS.md`
-if neither exists). Every agent reads it. Make sure it says:
+- For **Claude Code**, merge into `.claude/settings.json`'s `hooks` (creating
+  the file if there is none, keeping any `SessionStart` hook):
+
+  ```json
+  "hooks": {
+    "PostToolUse": [{"matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR\"/factory/bin/inline-comments-hook"}]}],
+    "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR\"/factory/bin/inline-comments-hook"}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR\"/factory/bin/inline-comments-hook"}]}],
+    "SubagentStop": [{"hooks": [{"type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR\"/factory/bin/inline-comments-hook"}]}]
+  }
+  ```
+
+The rule then applies to everyone working in the repository with those
+runtimes, not only the factory: say so in the hand-over. Add a line to
+`AGENTS.md`'s Software factory section saying inline comments are not added.
+
+**`AGENTS.md`** (or `GEMINI.md` / `CLAUDE.md`, whichever the project uses;
+create `AGENTS.md` if none exists). Every agent reads it. Make sure it says:
 
 - how to set up a fresh checkout (install dependencies, env files to copy);
 - how to start the dev server on a given port, if the project has one, and the
@@ -384,7 +444,9 @@ gh label create factory:needs-info --color FBCA04 --description "The factory ask
 gh label create factory:needs-human --color D93F0B --description "The factory needs a human decision on the PR"
 ```
 
-**With `--cloud`.** Fill the `ADAPT:` blocks in `scripts/cloud/setup.sh` and
+**With `--cloud`.** For Antigravity, fill `.agents/environment.json`'s
+`"install"` command with the fresh-checkout setup from `AGENTS.md`. For Claude
+Code, fill the `ADAPT:` blocks in `scripts/cloud/setup.sh` and
 `scripts/cloud/session-start.sh` with the fresh-checkout setup from
 `AGENTS.md`. `factory/CLOUD.md` tells the user how to create the environment;
 add the hosts the install needs beyond the default allowlist to its step 2 if
@@ -396,8 +458,8 @@ pin its action the way the repo's other workflows do. The workflow needs
 
 ## 3. Verify
 
-1. `grep -rn 'ADAPT:' .claude factory scripts .github 2>/dev/null` prints
-   nothing.
+1. `grep -rn 'ADAPT:' .agents .claude factory scripts .github 2>/dev/null`
+   prints nothing.
 2. In the project root, on the current branch, `bash factory/checks.sh` exits 0.
    If it fails there, the factory can never pass a job: fix the script (not
    the project) or tell the user what's broken.
@@ -409,15 +471,25 @@ pin its action the way the repo's other workflows do. The workflow needs
    the board too, and `factory/bin/job board` lists the open `factory` issues
    with their priorities and the current sprint (`none` when no sprint covers
    today).
-5. Each file in `.claude/agents/` has only these frontmatter keys: `name`,
-   `description`, `tools`, `model`, and `hooks` on the builder. Claude Code
-   ignores unknown keys without a warning, so a typo silently changes behaviour.
+5. Check agent frontmatter and configs for whichever runtime(s) were installed:
+   - **Antigravity**: each file in `.agents/agents/` has `name`, `description`,
+     `subagent: true`, `mainAgent: false`, `model` (`inherit`, `flash`, or
+     `pro`), and `tools` containing only valid Antigravity tool names
+     (`read_file`, `edit_file`, `write_file`, `run_command`, `manage_task`,
+     `search_web`, `invoke_subagent`, `send_message`);
+     `python3 -m json.tool .agents/hooks.json` succeeds (and
+     `.agents/environment.json` if `--cloud`).
+   - **Claude Code**: each file in `.claude/agents/` has only these frontmatter
+     keys: `name`, `description`, `tools`, `model`, and `hooks` on the builder.
+     Claude Code ignores unknown keys without a warning, so a typo silently
+     changes behaviour.
 6. `python3 -m json.tool factory/config.json` succeeds, and `factory/bin/job`
    starts (`factory/bin/job summary` prints a total): it refuses a `copilot`
    or `board` setting it can't use, naming it.
 7. `git check-ignore factory/jobs/x .worktrees/x` prints both paths, and
    `git status --porcelain --untracked-files=all` lists every copied file (the
-   skill, the agents and `factory/`, `factory/bin/` included) as committable.
+   skill, the agents, hooks and `factory/`, `factory/bin/` included) as
+   committable.
 
 ## 4. Hand over
 
@@ -428,16 +500,20 @@ so the install must be on that branch there before the first run.
 
 Then tell the user, in a few lines:
 
-- Label one or two small issues `factory`, then run `/factory run` in Claude
-  Code from the project root.
+- Label one or two small issues `factory`, then run `/factory run` in
+  Antigravity or Claude Code from the project root.
 - Every job ends as a PR. The approver merges what it approves; the rest wait
-  labeled `factory:needs-human`. Approve one by merging it on GitHub, or tell
-  the factory what to change with `/factory <anything>`.
-- Models follow risk: the builder runs on Sonnet for low-risk jobs and Opus
-  otherwise, and the security reviewer runs on Mythos (`claude-mythos-5-2`)
-  for high-risk jobs. Where the session can't run Mythos, the orchestrator
-  substitutes Fable; set `surface_reviewers.security.high` in
-  `factory/config.json` to choose another model.
+  labeled `factory:needs-human`. Approve one by merging it on GitHub (or
+  Gitea), or tell the factory what to change with `/factory <anything>`.
+- Models follow risk:
+  - In **Antigravity**, `intake` defaults to `inherit` (configurable via
+    `antigravity.intake` in `factory/config.json`), and `factory/bin/route`
+    dynamically assigns `flash`, `inherit`, or `pro` to `spec-writer`,
+    `builder`, `reviewers`, and `approver` based on risk and surfaces.
+  - In **Claude Code**, the builder runs on Sonnet for low-risk jobs and Opus
+    otherwise, and the security reviewer runs on Mythos (`claude-mythos-5-2`)
+    for high-risk jobs (substituting Fable where the session can't run Mythos;
+    set `surface_reviewers.security.high` in `factory/config.json` to change).
 - A high-risk job never merges on its own: it always ends with a person.
 - To start carefully, set `concurrency` to 1 in `factory/config.json` and read
   every PR until they trust it.
@@ -474,10 +550,12 @@ gate will and won't run:
 ## Upgrading later
 
 When the factory is already installed and the user asks to upgrade it, copy
-only the engine from `<template>/template/`, overwriting what is there:
+only the engine from `<template>/template/`, overwriting what is there (for
+whichever of `.agents/` and `.claude/` the repository has installed):
 
 ```
-.claude/skills/factory/SKILL.md
+.agents/skills/factory/SKILL.md   (if .agents/ is installed)
+.claude/skills/factory/SKILL.md   (if .claude/ is installed)
 factory/dashboard.html
 factory/bin/job
 factory/bin/gate
@@ -500,8 +578,11 @@ factory/tests/test_portable.py
 factory/tests/test_gitea.py
 ```
 
-Leave what the project adapted: `.claude/agents/`, `factory/checks.sh` and
-`factory/config.json`. Then:
+If `.agents/` is installed, make sure `.agents/hooks.json` has the template's
+`"factory-builder-gate"` entry (merging it if the file has other hooks).
+
+Leave what the project adapted: `.agents/agents/`, `.claude/agents/`,
+`factory/checks.sh` and `factory/config.json`. Then:
 
 - Compare each agent with the template's and bring over changes outside the
   parts the project adapted (the old `ADAPT:` spots). Show the user anything

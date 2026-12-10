@@ -330,6 +330,41 @@ class HookTest(unittest.TestCase):
         self.assertEqual(list(self.tmp.rglob("pwned")), [])
         self.assertFalse((ROOT / "pwned").exists())
 
+    def test_antigravity_hook_protocol(self):
+        self.edit("return 1;", "return 2; // why")
+        post = {"hookEventName": "PostToolUse", "cwd": str(self.repo),
+                "toolCall": {"name": "edit_file", "args": {"Path": str(self.repo / "src/A.cs")}}}
+        res = self.run_hook(post)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("src/A.cs:8: // why", json.loads(res.stdout)["overwriteResult"])
+
+        pre = {"hookEventName": "PreToolUse", "cwd": str(self.repo),
+               "toolCall": {"name": "run_command", "args": {"CommandLine": "git commit -am x"}}}
+        res = self.run_hook(pre)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = json.loads(res.stdout)
+        self.assertEqual(out["decision"], "deny")
+        self.assertIn("src/A.cs:8: // why", out["reason"])
+
+        stop = {"hookEventName": "Stop", "cwd": str(self.repo),
+                "terminationReason": "NO_TOOL_CALL", "continuationActive": False}
+        res = self.run_hook(stop)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = json.loads(res.stdout)
+        self.assertEqual(out["decision"], "continue")
+        self.assertIn("src/A.cs:8: // why", out["reason"])
+
+        stop_guard = {**stop, "continuationActive": True}
+        self.assertEqual(json.loads(self.run_hook(stop_guard).stdout), {})
+
+        stop_canceled = {**stop, "terminationReason": "USER_CANCELED"}
+        self.assertEqual(json.loads(self.run_hook(stop_canceled).stdout), {})
+
+        self.edit("return 2; // why", "return 2;")
+        self.assertEqual(json.loads(self.run_hook(post).stdout), {})
+        self.assertEqual(json.loads(self.run_hook(pre).stdout), {})
+        self.assertEqual(json.loads(self.run_hook(stop).stdout), {})
+
 
 if __name__ == "__main__":
     unittest.main()

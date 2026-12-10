@@ -965,12 +965,30 @@ if _board_problem:
     die(f"factory/config.json: {_board_problem}")
 
 
-# ---- Cost from Claude Code transcripts -------------------------------------
+# ---- Cost from Claude Code and Antigravity transcripts ---------------------
+
+
+ANTIGRAVITY_PRODUCTS = ("antigravity", "antigravity-cli", "antigravity-ide")
+EFFORT_SUFFIX = re.compile(r"-(?:xhigh|high|medium|low|thinking)$")
+_warned_models = set()
 
 
 def projects_dir():
     """<config>/projects, where <config> is CLAUDE_CONFIG_DIR when set, else ~/.claude."""
     return Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude")) / "projects"
+
+
+def antigravity_brain_dirs():
+    """Where Antigravity (App, CLI, IDE) stores conversation transcripts."""
+    base = Path(os.environ.get("ANTIGRAVITY_CONFIG_DIR", Path.home() / ".gemini"))
+    return [base / product / "brain" for product in ANTIGRAVITY_PRODUCTS]
+
+
+def antigravity_transcripts():
+    """Every Antigravity transcript.jsonl across App, CLI and IDE brain folders."""
+    for brain in antigravity_brain_dirs():
+        if brain.is_dir():
+            yield from brain.glob("*/.system_generated/logs/transcript.jsonl")
 
 
 _first_entries = {}
@@ -1003,18 +1021,52 @@ def first_entry(path):
 def job_transcripts(job):
     """(path, first entry) of each subagent transcript whose prompt names this job's folder.
 
-    Searches every project folder: <config>/projects/<project>/<session>/subagents/agent-<id>.jsonl.
+    Searches every Claude Code project folder
+    (<config>/projects/<project>/<session>/subagents/agent-*.jsonl) and every
+    Antigravity brain folder
+    (<gemini>/<product>/brain/<conversation-id>/.system_generated/logs/transcript.jsonl).
     Folders that are missing or can't be listed, and files that can't be read,
     are skipped.
     """
     needle = f"Job folder: {job_dir(job['id'])}/"
     found = []
-    for path in projects_dir().glob("*/*/subagents/agent-*.jsonl"):
+    for path in itertools.chain(projects_dir().glob("*/*/subagents/agent-*.jsonl"), antigravity_transcripts()):
         entry = first_entry(path)
         prompt = transcript_prompt(entry)
         if prompt is not None and needle in prompt:
             found.append((path, entry))
     return found
+
+
+def model_price(model, prices):
+    """Pricing entry for `model` from config.json `prices_usd_per_mtok`, or None.
+
+    Antigravity transcripts append thinking-level suffixes (such as `-high` or
+    `-xhigh`) to model names, so fall back to the base name when the exact name
+    isn't listed.
+    """
+    if model in prices:
+        return prices[model]
+    base = EFFORT_SUFFIX.sub("", model)
+    return prices.get(base)
+
+
+def add_cost(total, model, input_tokens, output_tokens, cache_read=0, cache_write_5m=0, cache_write_1h=0, prices=None):
+    tokens = input_tokens + output_tokens + cache_read + cache_write_5m + cache_write_1h
+    if tokens == 0:
+        return total
+    p = model_price(model, prices)
+    if p is None:
+        if model not in _warned_models:
+            _warned_models.add(model)
+            print(f"job: no price for model {model} in factory/config.json prices_usd_per_mtok; counting its cost as $0",
+                  file=sys.stderr)
+        return total
+    return total + (input_tokens * p.get("input", 0.0)
+                    + output_tokens * p.get("output", 0.0)
+                    + cache_write_5m * p.get("cache_write_5m", 0.0)
+                    + cache_write_1h * p.get("cache_write_1h", 0.0)
+                    + cache_read * p.get("cache_read", 0.0)) / 1e6
 
 
 def cost_usd(job):
@@ -1023,7 +1075,9 @@ def cost_usd(job):
     Claude Code writes each subagent's messages, with model and token usage, to
     <config>/projects/<project>/<session>/subagents/agent-<id>.jsonl, under
     whichever project folder the session started in; every project folder is
-    searched. Every factory prompt starts with `Job folder: <path>`, which ties a
+    searched. Antigravity writes each conversation's steps to
+    <gemini>/<product>/brain/<conversation-id>/.system_generated/logs/transcript.jsonl.
+    Every factory prompt starts with `Job folder: <path>`, which ties a
     transcript to its job across sessions. None when no transcript on this
     machine names the job; a found transcript without usage gives 0.0.
     """
@@ -1034,11 +1088,12 @@ def cost_usd(job):
     total = 0.0
     for path, _ in files:
         usage_by_message = {}
+        usage_by_step = {}
         # A damaged line (cut off, not JSON, bad UTF-8, wrong shape) or an unreadable file is skipped, not fatal.
         try:
             with path.open(encoding="utf-8", errors="replace") as f:
                 f.readline()
-                for line in f:
+                for idx, line in enumerate(f, start=1):
                     entry = transcript_entry(line)
                     if entry is None:
                         continue
@@ -1047,24 +1102,31 @@ def cost_usd(job):
                         if not isinstance(msg["usage"], dict) or "id" not in msg or "model" not in msg:
                             continue
                         usage_by_message[msg["id"]] = (msg["model"], msg["usage"])
+                    elif entry.get("type") == "PLANNER_RESPONSE":
+                        model = entry.get("model")
+                        if not isinstance(model, str) or not model or model.startswith("<"):
+                            continue
+                        step_key = entry.get("step_index", idx)
+                        usage_by_step[step_key] = (
+                            model,
+                            entry.get("input_tokens", 0) if type(entry.get("input_tokens")) is int else 0,
+                            entry.get("output_tokens", 0) if type(entry.get("output_tokens")) is int else 0,
+                            entry.get("cache_read_tokens", 0) if type(entry.get("cache_read_tokens")) is int else 0,
+                            entry.get("cache_write_tokens", 0) if type(entry.get("cache_write_tokens")) is int else 0,
+                        )
         except OSError:
             continue
         for model, u in usage_by_message.values():
-            tokens = (u.get("input_tokens", 0) + u.get("output_tokens", 0)
-                      + u.get("cache_creation_input_tokens", 0) + u.get("cache_read_input_tokens", 0))
-            if tokens == 0:
-                continue
-            if model not in prices:
-                die(f"no price for model {model} in factory/config.json prices_usd_per_mtok")
-            p = prices[model]
             split = u.get("cache_creation") or {}
             write_1h = split.get("ephemeral_1h_input_tokens", 0)
             write_5m = u.get("cache_creation_input_tokens", 0) - write_1h
-            total += (u.get("input_tokens", 0) * p["input"]
-                      + u.get("output_tokens", 0) * p["output"]
-                      + write_5m * p["cache_write_5m"]
-                      + write_1h * p["cache_write_1h"]
-                      + u.get("cache_read_input_tokens", 0) * p["cache_read"]) / 1e6
+            total = add_cost(
+                total, model,
+                u.get("input_tokens", 0), u.get("output_tokens", 0),
+                cache_read=u.get("cache_read_input_tokens", 0),
+                cache_write_5m=write_5m, cache_write_1h=write_1h, prices=prices)
+        for model, inp, out, cache_read, cache_write in usage_by_step.values():
+            total = add_cost(total, model, inp, out, cache_read=cache_read, cache_write_5m=cache_write, prices=prices)
     return round(total, 2)
 
 
@@ -1078,13 +1140,19 @@ def transcript_entry(line):
 
 
 def transcript_prompt(entry):
-    """The prompt text of a transcript's first entry, or None."""
-    msg = entry.get("message") if entry else None
-    content = msg.get("content") if isinstance(msg, dict) else None
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return " ".join(b["text"] for b in content if isinstance(b, dict) and isinstance(b.get("text"), str))
+    """The prompt text of a transcript's first entry (Claude Code or Antigravity), or None."""
+    if not entry:
+        return None
+    msg = entry.get("message")
+    if isinstance(msg, dict):
+        content = msg.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return " ".join(b["text"] for b in content if isinstance(b, dict) and isinstance(b.get("text"), str))
+        return None
+    if entry.get("type") == "USER_INPUT" and isinstance(entry.get("content"), str):
+        return entry["content"]
     return None
 
 
@@ -1101,12 +1169,13 @@ def transcript_agent_type(path):
 def reviewer_models(job):
     """The model each routed reviewer's latest review run used, or None.
 
-    Reads the same subagent transcripts as cost_usd (job_transcripts). A transcript belongs to
-    reviewer r by its meta file's `agentType` (`reviewer-<r>`), or without one
-    by the scratch path `/<job-id>/reviewer-<r>/` in its prompt. The latest run
-    has the highest `Review round <N>`, then the latest first-line timestamp;
-    its model is that of its last assistant entry. Damaged files and lines are
-    skipped, never fatal.
+    Reads the same subagent transcripts as cost_usd (job_transcripts, covering
+    Claude Code and Antigravity). A transcript belongs to reviewer r by its meta
+    file's `agentType` (`reviewer-<r>`), or without one by the scratch path
+    `/<job-id>/reviewer-<r>/` in its prompt. The latest run has the highest
+    `Review round <N>`, then the latest first-line timestamp; its model is that
+    of its last assistant/planner entry. Damaged files and lines are skipped,
+    never fatal.
     """
     names = reviewers(job)
     latest = {}
@@ -1118,11 +1187,14 @@ def reviewer_models(job):
                 model = None
                 for line in f:
                     entry = transcript_entry(line) or {}
-                    msg = entry.get("message")
-                    if entry.get("type") == "assistant" and isinstance(msg, dict):
-                        m = msg.get("model")
-                        if isinstance(m, str) and m and not m.startswith("<"):
-                            model = m
+                    if entry.get("type") == "assistant" and isinstance(entry.get("message"), dict):
+                        m = entry["message"].get("model")
+                    elif entry.get("type") == "PLANNER_RESPONSE":
+                        m = entry.get("model")
+                    else:
+                        continue
+                    if isinstance(m, str) and m and not m.startswith("<"):
+                        model = m
         except OSError:
             continue
         if model is None:
@@ -1135,7 +1207,7 @@ def reviewer_models(job):
         if owner is None:
             continue
         m = re.search(r"Review round (\d+)", prompt)
-        stamp = first.get("timestamp")
+        stamp = first.get("timestamp") or first.get("created_at")
         key = (int(m.group(1)) if m else 0, isinstance(stamp, str), stamp if isinstance(stamp, str) else "")
         if owner not in latest or key > latest[owner][0]:
             latest[owner] = (key, model)
@@ -1281,7 +1353,8 @@ def mark_ready(number):
 
 PR_HEADINGS = ["Background", "The problem", "The change", "Testing", "Proof", "Where to look"]
 # The PR is the project's own record, so nothing in it credits the tool that wrote it.
-ATTRIBUTION = re.compile(r"co-authored-by:|generated (?:with|by)\b.*\b(?:claude|anthropic|ai)\b|\U0001F916", re.I)
+ATTRIBUTION = re.compile(
+    r"co-authored-by:|generated (?:with|by)\b.*\b(?:claude|anthropic|antigravity|gemini|ai)\b|\U0001F916", re.I)
 # Images and videos pr.md's `## Proof` links as `proof/<name>`. A PR description can only show a file
 # that has a URL, so they go on a branch of their own, one folder per job.
 PROOF_BRANCH = "factory-proof"
@@ -1336,6 +1409,11 @@ def pr_proof(job, prose):
     return PROOF_LINK.sub(lambda m: f"]({file_url(PROOF_BRANCH, job['id'] + '/' + m.group(1), raw=True)})", prose)
 
 
+def builder_doc():
+    found = [rel for rel in (".agents/agents/builder.md", ".claude/agents/builder.md") if (REPO / rel).is_file()]
+    return " or ".join(found) if found else "builder.md"
+
+
 def pr_body(job):
     """The PR body: `Closes #<issue>` (and `Replaces #<n>` for a job titled
     `Dependabot #<n>` that opened a PR of its own; a job working in Dependabot's
@@ -1343,7 +1421,7 @@ def pr_body(job):
     job's pr.md with its `## Where to look` list as a table of links to
     the Files tab. Refuses a pr.md that breaks the format builder.md gives."""
     path = job_dir(job["id"]) / "pr.md"
-    fix = "see the pr.md template in .claude/agents/builder.md"
+    fix = f"see the pr.md template in {builder_doc()}"
     require(path.exists(), f"pr.md doesn't exist; write it in the job folder ({fix})")
     text = path.read_text()
     parts = re.split(r"^## (.*)\n?", text, flags=re.M)
