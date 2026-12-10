@@ -455,7 +455,9 @@ and don't name job-folder files.
 this PR merges, so work that still needs doing and is written only as prose in
 a job file is lost. List there everything in the spec you did not build, every gap you know the
 change leaves, and cleanup it makes necessary. Keep an entry in each round's
-`build.md` for as long as the work is still not done.
+`build.md` for as long as the work is still not done. Don't repeat an entry
+`intake.md` or `spec.md` already has under `## Follow-ups`: each listing of the
+same work files an issue of its own.
 Each entry is `### <k>. <title>` (numbered `1.`, `2.`, ... in order, a title of
 at most 120 characters), then an optional `Needs: <j>[, <j>...]` line naming
 earlier entries of this file it builds on, then a body for a reader with no

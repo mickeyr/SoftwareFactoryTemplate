@@ -174,7 +174,9 @@ this PR merges, so work that still needs doing and is written only as prose in
 a job file is lost. List there every real problem you decided not to ask for changes on: a bug that
 was already there, a gap just outside this change, work the build put off. A
 matter of taste is a Note, not a follow-up. Only the last round's review is
-read, so repeat an entry in each round while it still holds.
+read, so repeat an entry in each round while it still holds. Don't list work
+that `intake.md`, `spec.md` or `build.md` already has under `## Follow-ups`:
+each listing of the same work files an issue of its own.
 Each entry is `### <k>. <title>` (numbered `1.`, `2.`, ... in order, a title of
 at most 120 characters), then an optional `Needs: <j>[, <j>...]` line naming
 earlier entries of this file it builds on, then a body for a reader with no

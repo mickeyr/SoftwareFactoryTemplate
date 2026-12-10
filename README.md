@@ -155,6 +155,7 @@ cloud sets need GitHub.
 - **No lost work.** Every step can list work it leaves out under
   `## Follow-ups` in its own file. The script files each entry as a new
   `factory` issue before the PR merges, held until the first issue closes.
+  Work listed in more than one file under the same title is filed once.
   There is no cap on how many, and a follow-up can have follow-ups.
 - **No tool credit.** Commits and PR descriptions never carry a
   `Co-Authored-By:` trailer or a "Generated with" line.

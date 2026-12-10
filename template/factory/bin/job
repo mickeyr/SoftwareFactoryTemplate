@@ -578,14 +578,34 @@ def late_follow_ups(job):
     return {origin: listed for origin, listed in found.items() if listed}
 
 
+def same_title(title):
+    """A follow-up title as compared for duplicates: case, spacing and end punctuation ignored."""
+    return " ".join(title.casefold().split()).rstrip(".!:;")
+
+
+def filed_follow_ups(issues, source):
+    """{same_title: number} of the follow-ups already filed for `source`, from any step."""
+    prefix = f"<!-- factory follow-up of #{source}, "
+    found = {}
+    for i in sorted(issues, key=lambda i: i["number"]):
+        if any(line.startswith(prefix) for line in (i["body"] or "").splitlines()):
+            found.setdefault(same_title(i["title"]), i["number"])
+    return found
+
+
 def file_late_follow_ups(job, late):
     """Find or file one `factory` issue per entry and say so on the job's issue.
     Runs before the merge and again once the PR is merged (a person may merge it),
-    so a retry reuses the issues already filed, found by their marker line."""
+    so a retry reuses the issues already filed, found by their marker line.
+    The steps often list the same work in more than one file (the build notes
+    repeat the spec's, two reviews name one gap): an entry whose title matches a
+    follow-up already filed for this issue, or one listed in an earlier file,
+    reuses that issue instead of filing another."""
     if not late:
         return
     source = job["issue"]
     mine = operator_issues()
+    known = filed_follow_ups(mine, source)
     new = []
     for origin, listed in late.items():
         numbers = {}
@@ -595,10 +615,14 @@ def file_late_follow_ups(job, late):
             if found:
                 numbers[e["k"]] = found["number"]
                 continue
+            if same_title(e["title"]) in known:
+                numbers[e["k"]] = known[same_title(e["title"])]
+                continue
             depends = f"Depends on #{source}" + "".join(f", #{numbers[n]}" for n in e["needs"])
             body = (f"{e['body']}\n\nThis came up while building #{source} and was left out of that change. "
                     f"The factory will pick it up once #{source} is closed.\n\n{depends}\n\n{marker}")
             numbers[e["k"]] = create_issue(e["title"], body)["number"]
+            known[same_title(e["title"])] = numbers[e["k"]]
             new.append(f"- #{numbers[e['k']]} {e['title']}")
     if new:
         comment(source, "### Factory: follow-up issues\n\nWork left out of this change, filed so it isn't lost:\n\n"
