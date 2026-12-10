@@ -2071,6 +2071,43 @@ class MergeTest(JobFilesTest):
         self.assertIn("- #42 Not yet filed", said)
         self.assertNotIn("#41", said)
 
+    def test_work_listed_in_several_files_is_filed_once(self):
+        """The build notes repeat the spec's entry and two reviews name one gap: one issue each."""
+        self.gh.answers["GET repos/o/r/pulls/7"] = {"merged": True, "draft": False}
+        self.gh.answers[self.LIST] = [[]]
+        self.gh.answers[self.CREATE] = iter({"number": n} for n in (41, 42, 43))
+        j = self.make_job(stage="needs-human", pr=7)
+        self.write("spec.md", "# Spec\n\n## Follow-ups\n### 1. Export as CSV\nNothing exports today.\n")
+        self.write("build.md", "DONE\n\n## Follow-ups\n### 1. Export as CSV.\nStill not built.\n"
+                               "\n### 2. Cover the retry path\nNo test covers it.\n")
+        self.write("round-1/review-code.md", "PASS\n\n## Follow-ups\n### 1. cover the  retry path\nUntested.\n"
+                                             "\n### 2. Then document CSV\nNeeds: 1\nOnce it exists.\n")
+        self.write("round-1/review-security.md", "PASS\n\n## Follow-ups\n### 1. Cover the retry path\nSame.\n")
+        job.save(job.advance(job.sync(j), "merged"))
+        self.assertEqual([c[5] for c in self.creates()],
+                         ["title=Export as CSV", "title=Cover the retry path", "title=Then document CSV"])
+        bodies = [c[c.index("-f") + 3].removeprefix("body=") for c in self.creates()]
+        # `Needs: 1` in the review names its own entry 1, filed as the build's #42.
+        self.assertEqual(job.dependencies(bodies[2]), [5, 42])
+        [said] = [c[-1] for c in self.gh.calls if self.gh.key(c) == self.COMMENT]
+        self.assertIn("- #41 Export as CSV\n- #42 Cover the retry path\n- #43 Then document CSV", said)
+
+    def test_title_of_a_follow_up_already_filed_for_the_issue_is_not_filed_again(self):
+        """Intake's follow-up, filed when the job went to spec, isn't filed again from the build notes;
+        another issue's follow-up with the same title is not this issue's."""
+        self.gh.answers["GET repos/o/r/pulls/7"] = {"merged": True, "draft": False}
+        intakes = {**issue(30, author="op", body="x\n\nDepends on #5\n\n<!-- factory follow-up of #5, entry 1 -->"),
+                   "title": "Export as CSV"}
+        other = {**issue(31, author="op", body="x\n\nDepends on #50\n\n<!-- factory follow-up of #50, entry 1 -->"),
+                 "title": "Rename the helper"}
+        self.gh.answers[self.LIST] = [[intakes, other]]
+        self.gh.answers[self.CREATE] = iter([{"number": 42}])
+        j = self.make_job(stage="needs-human", pr=7)
+        self.write("build.md", "DONE\n\n## Follow-ups\n### 1. Export as CSV\nNot built.\n"
+                               "\n### 2. Rename the helper\nIt misleads.\n")
+        job.save(job.advance(job.sync(j), "merged"))
+        self.assertEqual([c[5] for c in self.creates()], ["title=Rename the helper"])
+
     def test_section_that_cannot_be_filed_stops_the_move(self):
         j = self.make_job(stage="approve", pr=7)
         self.write("decision.md", "APPROVE\n\n## Follow-ups\nDo the rest later.\n")
