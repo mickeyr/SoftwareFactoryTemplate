@@ -5,6 +5,7 @@ import {
   formatCost,
   isCostUnknown,
   safeExternalUrl,
+  verdictOf,
 } from './api.js';
 import {
   extractSection,
@@ -299,6 +300,93 @@ function createHeader(job, state, activeTab, handlers) {
   return header;
 }
 
+export function resolveRoundVerdict(job, roundNum, verdictsByRound, firstLines) {
+  const v = verdictsByRound?.[roundNum];
+  const current = roundNum === job.round;
+  const checksKey = `round-${roundNum}/checks.md`;
+  const gateFromFile = firstLines?.has(checksKey) ? verdictOf(firstLines.get(checksKey)) : null;
+  const gate = v?.gate || (current ? job.gate : null) || gateFromFile || 'pending';
+
+  const reviewerSet = new Set(Object.keys(job.agents?.reviewers || {}));
+  if (reviewerSet.size === 0) {
+    for (const r of Object.keys(v?.reviews || {})) reviewerSet.add(r);
+    if (current) {
+      for (const r of Object.keys(job.reviews || {})) reviewerSet.add(r);
+    }
+    if (firstLines) {
+      const prefix = `round-${roundNum}/review-`;
+      for (const key of firstLines.keys()) {
+        if (key.startsWith(prefix) && key.endsWith('.md')) {
+          reviewerSet.add(key.slice(prefix.length, -3));
+        }
+      }
+    }
+  }
+
+  const reviewers = [...reviewerSet];
+  const reviews = {};
+  for (const rev of reviewers) {
+    const revKey = `round-${roundNum}/review-${rev}.md`;
+    if (v?.reviews?.[rev]) {
+      reviews[rev] = v.reviews[rev];
+    } else if (current && job.reviews?.[rev]) {
+      reviews[rev] = job.reviews[rev];
+    } else if (firstLines?.has(revKey)) {
+      reviews[rev] = verdictOf(firstLines.get(revKey));
+    } else {
+      reviews[rev] = 'pending';
+    }
+  }
+
+  return { gate, reviews, reviewers };
+}
+
+export function computeInspectorSignature(activeJob, curState, curTab, activeFile, cache, flags) {
+  return JSON.stringify({
+    id: activeJob.id,
+    title: activeJob.title,
+    stage: activeJob.stage,
+    round: activeJob.round,
+    round_limit: activeJob.round_limit,
+    gate: activeJob.gate,
+    reviews: activeJob.reviews,
+    risk: activeJob.risk,
+    intake: activeJob.intake,
+    person_decides: activeJob.person_decides,
+    agents: activeJob.agents,
+    branch: activeJob.branch,
+    slices: activeJob.slices,
+    escalated_from: activeJob.escalated_from,
+    cost_usd: activeJob.cost_usd,
+    cost_known: activeJob.cost_known,
+    updating: activeJob.updating,
+    pr: activeJob.pr,
+    pr_url: activeJob.pr_url,
+    issue_url: activeJob.issue_url,
+    started: activeJob.started,
+    ended: activeJob.ended,
+    tab: curTab,
+    file: activeFile,
+    files: cache.files,
+    proof: cache.proof.files.map((p) => p.name),
+    activeText: activeFile ? cache.texts.get(activeFile) || '' : '',
+    prText: cache.texts.get('pr.md') || '',
+    decisionText: cache.texts.get('decision.md') || '',
+    intakeText: cache.texts.get('intake.md') || '',
+    specText: cache.texts.get('spec.md') || '',
+    issueText: cache.texts.get('issue.md') || '',
+    roundVerdicts: curState.roundVerdicts?.[activeJob.id] || null,
+    firstLines: [...cache.firstLines.entries()],
+    backlogItem: findBacklogItem(curState, activeJob),
+    loading: cache.loading,
+    error: cache.error,
+    writable: curState.capabilities?.writable,
+    local: isLocalMode(curState),
+    hasDiff: flags.hasDiff,
+    hasActionBar: flags.hasActionBar,
+  });
+}
+
 function buildOverviewPane(job, state, handlers) {
   const pane = document.createElement('div');
   pane.className = 'inspector-pane';
@@ -371,7 +459,6 @@ function buildOverviewPane(job, state, handlers) {
     const roundsWrap = document.createElement('div');
     roundsWrap.className = 'overview-rounds';
     const verdictsByRound = state.roundVerdicts?.[job.id] || {};
-    const reviewers = Object.keys(job.agents?.reviewers || {});
 
     for (let r = 1; r <= job.round; r++) {
       const row = document.createElement('div');
@@ -381,9 +468,12 @@ function buildOverviewPane(job, state, handlers) {
       rn.textContent = `R${r}`;
       row.appendChild(rn);
 
-      const v = verdictsByRound[r];
-      const current = r === job.round;
-      const gateVal = v?.gate || (current ? job.gate : null) || 'pending';
+      const { gate: gateVal, reviews: revMap, reviewers } = resolveRoundVerdict(
+        job,
+        r,
+        verdictsByRound,
+        inspectorCache.firstLines
+      );
 
       const chips = document.createElement('div');
       chips.className = 'chip-row';
@@ -401,11 +491,6 @@ function buildOverviewPane(job, state, handlers) {
       chips.appendChild(gateBtn);
 
       if (gateVal === 'PASS') {
-        const revMap = v?.reviews && Object.keys(v.reviews).length > 0
-          ? v.reviews
-          : current
-            ? job.reviews || {}
-            : {};
         for (const rev of reviewers) {
           const rv = revMap[rev] || 'pending';
           const revBtn = document.createElement('button');
@@ -682,7 +767,9 @@ async function loadInspectorData(job, state, onLoaded) {
     const activeFile =
       state.inspectorFile && files.includes(state.inspectorFile) ? state.inspectorFile : files[0] || null;
     const priorityFiles = new Set(
-      ['decision.md', 'intake.md', 'pr.md', 'spec.md', activeFile].filter((f) => f && files.includes(f))
+      ['decision.md', 'intake.md', 'pr.md', 'spec.md', 'issue.md', activeFile].filter(
+        (f) => f && files.includes(f)
+      )
     );
 
     await Promise.all(
@@ -766,27 +853,7 @@ export function renderInspector(container, state, handlers) {
         ? curState.inspectorFile
         : inspectorCache.files[0] || null;
 
-    const sig = JSON.stringify({
-      id: activeJob.id,
-      stage: activeJob.stage,
-      round: activeJob.round,
-      gate: activeJob.gate,
-      reviews: activeJob.reviews,
-      cost_usd: activeJob.cost_usd,
-      cost_known: activeJob.cost_known,
-      updating: activeJob.updating,
-      pr: activeJob.pr,
-      tab: curTab,
-      file: activeFile,
-      files: inspectorCache.files,
-      proof: inspectorCache.proof.files.map((p) => p.name),
-      activeText: activeFile ? inspectorCache.texts.get(activeFile) || '' : '',
-      prText: inspectorCache.texts.get('pr.md') || '',
-      decisionText: inspectorCache.texts.get('decision.md') || '',
-      intakeText: inspectorCache.texts.get('intake.md') || '',
-      loading: inspectorCache.loading,
-      writable: curState.capabilities?.writable,
-      local: isLocalMode(curState),
+    const sig = computeInspectorSignature(activeJob, curState, curTab, activeFile, inspectorCache, {
       hasDiff: hasDiffRenderer(),
       hasActionBar: Boolean(actionBarRenderer),
     });

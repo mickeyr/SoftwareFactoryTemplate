@@ -51,8 +51,8 @@
   --radius-sm: 4px;
   --radius-md: 8px;
   --radius-lg: 10px;
-  --shadow-sm: light-dark(0 1px 2px rgb(22 22 20 / 0.05), 0 1px 2px rgb(0 0 0 / 0.35));
-  --shadow-lg: light-dark(0 18px 48px -12px rgb(22 22 20 / 0.22), 0 18px 48px -12px rgb(0 0 0 / 0.65));
+  --shadow-sm: 0 1px 2px light-dark(rgb(22 22 20 / 0.05), rgb(0 0 0 / 0.35));
+  --shadow-lg: 0 18px 48px -12px light-dark(rgb(22 22 20 / 0.22), rgb(0 0 0 / 0.65));
 
   --rail-width: 224px;
 }
@@ -61,6 +61,10 @@
 *::before,
 *::after {
   box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
 }
 
 html,

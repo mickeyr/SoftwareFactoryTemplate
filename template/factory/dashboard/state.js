@@ -67,7 +67,9 @@ function readInitialViewMode() {
   return saved === 'board' || saved === 'table' ? saved : 'table';
 }
 
-export function parseLocationHash(hash = window.location.hash) {
+export function parseLocationHash(
+  hash = typeof window !== 'undefined' ? window.location.hash : ''
+) {
   const cleaned = String(hash || '').replace(/^#/, '').trim();
   if (!cleaned) return {};
   if (VALID_ROUTES.has(cleaned)) {
@@ -214,17 +216,19 @@ export const store = {
   },
 };
 
-window.addEventListener('hashchange', () => {
-  const parsed = parseLocationHash(window.location.hash);
-  const patch = {};
-  if (parsed.selectedJobId) {
-    patch.selectedJobId = parsed.selectedJobId;
-    patch.inspectorTab = parsed.inspectorTab || 'overview';
-  } else {
-    if (currentState.selectedJobId) patch.selectedJobId = null;
-    if (parsed.route) patch.route = parsed.route;
-  }
-  if (Object.keys(patch).length > 0) {
-    store.setState(patch);
-  }
-});
+if (typeof window !== 'undefined') {
+  window.addEventListener('hashchange', () => {
+    const parsed = parseLocationHash(window.location.hash);
+    const patch = {};
+    if (parsed.selectedJobId) {
+      patch.selectedJobId = parsed.selectedJobId;
+      patch.inspectorTab = parsed.inspectorTab || 'overview';
+    } else {
+      if (currentState.selectedJobId) patch.selectedJobId = null;
+      if (parsed.route) patch.route = parsed.route;
+    }
+    if (Object.keys(patch).length > 0) {
+      store.setState(patch);
+    }
+  });
+}
