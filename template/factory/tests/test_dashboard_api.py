@@ -227,6 +227,11 @@ class LocalAPITest(unittest.TestCase):
         self.assertEqual(status, 403)
         self.assertEqual(body["ok"], False)
 
+        # Non-ASCII X-Factory-Token (decoded as iso-8859-1 by http.server) -> 403, not 500/TypeError
+        status, _, body, _ = self.post_json(path, {"text": "hi"}, headers={"X-Factory-Token": "bad-tok\xe9n"})
+        self.assertEqual(status, 403)
+        self.assertEqual(body["ok"], False)
+
         # Foreign Origin -> 403
         for origin in ("https://evil.example", "http://evil.example", f"http://127.0.0.1:{self.port + 1}", "null", ""):
             status, _, body, _ = self.post_json(path, {"text": "hi"}, headers={"Origin": origin})

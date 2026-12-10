@@ -182,7 +182,11 @@ class LocalAPI:
             raise APIError(403, "forbidden Sec-Fetch-Site header")
 
         tokens = handler.headers.get_all("X-Factory-Token") or []
-        if len(tokens) != 1 or not tokens[0] or not hmac.compare_digest(tokens[0], self.csrf_token):
+        if (
+            len(tokens) != 1
+            or not tokens[0]
+            or not hmac.compare_digest(tokens[0].encode("utf-8"), self.csrf_token.encode("utf-8"))
+        ):
             raise APIError(403, "missing or invalid X-Factory-Token")
 
     def _read_json_body(self, handler):
