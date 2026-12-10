@@ -19,6 +19,22 @@ CONFIG = {
                           "security": {"low": {"security": "opus"}, "medium": {"security": "opus"},
                                        "high": {"security": "claude-mythos-5-2"}}},
     "builder_models": {"low": "sonnet", "medium": "opus", "high": "opus"},
+    "antigravity": {
+        "intake": "inherit",
+        "routing": {
+            "low": {"spec-writer": "inherit", "builder": "flash", "approver": "inherit",
+                    "reviewers": {"code": "flash"}},
+            "medium": {"spec-writer": "inherit", "builder": "inherit", "approver": "pro",
+                       "reviewers": {"code": "inherit"}},
+            "high": {"spec-writer": "pro", "builder": "pro", "approver": "pro",
+                     "reviewers": {"code": "pro"}},
+        },
+        "surface_reviewers": {
+            "ui": {"ux": {"low": "flash", "medium": "inherit", "high": "pro"},
+                   "ui": {"low": "flash", "medium": "inherit", "high": "pro"}},
+            "security": {"security": "pro"},
+        },
+    },
 }
 
 
@@ -52,6 +68,52 @@ class AgentsForTest(unittest.TestCase):
             route.agents_for("extreme", [], CONFIG)
         with self.assertRaises(route.RouteError):
             route.agents_for("low", ["database"], CONFIG)
+
+    def test_antigravity_low_risk_no_surfaces(self):
+        self.assertEqual(route.agents_for("low", [], CONFIG)["antigravity"], {
+            "spec-writer": "inherit",
+            "builder": "flash",
+            "approver": "inherit",
+            "reviewers": {"code": "flash"},
+        })
+
+    def test_antigravity_medium_risk_with_ui_surface(self):
+        self.assertEqual(route.agents_for("medium", ["ui"], CONFIG)["antigravity"], {
+            "spec-writer": "inherit",
+            "builder": "inherit",
+            "approver": "pro",
+            "reviewers": {"code": "inherit", "ux": "inherit", "ui": "inherit"},
+        })
+
+    def test_antigravity_low_risk_with_ui_and_security_surfaces(self):
+        self.assertEqual(route.agents_for("low", ["ui", "security"], CONFIG)["antigravity"], {
+            "spec-writer": "inherit",
+            "builder": "flash",
+            "approver": "inherit",
+            "reviewers": {"code": "flash", "ux": "flash", "ui": "flash", "security": "pro"},
+        })
+
+    def test_antigravity_high_risk_with_all_surfaces(self):
+        self.assertEqual(route.agents_for("high", ["ui", "security"], CONFIG)["antigravity"], {
+            "spec-writer": "pro",
+            "builder": "pro",
+            "approver": "pro",
+            "reviewers": {"code": "pro", "ux": "pro", "ui": "pro", "security": "pro"},
+        })
+
+    def test_antigravity_invalid_tier_is_refused(self):
+        bad = {
+            **CONFIG,
+            "antigravity": {
+                "intake": "inherit",
+                "routing": {"low": {"spec-writer": "opus", "builder": "flash", "approver": "inherit",
+                                    "reviewers": {"code": "flash"}}},
+                "surface_reviewers": {},
+            },
+        }
+        with self.assertRaises(route.RouteError) as e:
+            route.agents_for("low", [], bad)
+        self.assertIn("opus", str(e.exception))
 
 
 if __name__ == "__main__":

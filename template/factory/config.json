@@ -46,6 +46,52 @@
     "medium": "opus",
     "high": "opus"
   },
+  "antigravity": {
+    "intake": "inherit",
+    "routing": {
+      "low": {
+        "spec-writer": "inherit",
+        "builder": "flash",
+        "approver": "inherit",
+        "reviewers": {
+          "code": "flash"
+        }
+      },
+      "medium": {
+        "spec-writer": "inherit",
+        "builder": "inherit",
+        "approver": "pro",
+        "reviewers": {
+          "code": "inherit"
+        }
+      },
+      "high": {
+        "spec-writer": "pro",
+        "builder": "pro",
+        "approver": "pro",
+        "reviewers": {
+          "code": "pro"
+        }
+      }
+    },
+    "surface_reviewers": {
+      "ui": {
+        "ux": {
+          "low": "flash",
+          "medium": "inherit",
+          "high": "pro"
+        },
+        "ui": {
+          "low": "flash",
+          "medium": "inherit",
+          "high": "pro"
+        }
+      },
+      "security": {
+        "security": "pro"
+      }
+    }
+  },
   "copilot": {
     "enabled": false,
     "risks": [
@@ -130,6 +176,46 @@
       "cache_write_5m": 0.125,
       "cache_write_1h": 0.2,
       "cache_read": 0.01
+    },
+    "gemini-4-neon": {
+      "input": 2.0,
+      "output": 12.0,
+      "cache_read": 0.2
+    },
+    "gemini-4-carbon": {
+      "input": 2.0,
+      "output": 12.0,
+      "cache_read": 0.2
+    },
+    "gemini-4-hydrogen": {
+      "input": 0.5,
+      "output": 3.0,
+      "cache_read": 0.05
+    },
+    "gemini-4-argon": {
+      "input": 2.0,
+      "output": 12.0,
+      "cache_read": 0.2
+    },
+    "gemini-3.1-pro": {
+      "input": 2.0,
+      "output": 12.0,
+      "cache_read": 0.2
+    },
+    "gemini-3.8-flash": {
+      "input": 0.5,
+      "output": 3.0,
+      "cache_read": 0.05
+    },
+    "gemini-3.7-flash": {
+      "input": 0.5,
+      "output": 3.0,
+      "cache_read": 0.05
+    },
+    "gemini-3.6-flash": {
+      "input": 0.5,
+      "output": 3.0,
+      "cache_read": 0.05
     }
   }
 }

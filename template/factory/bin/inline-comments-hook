@@ -54,6 +54,7 @@ inline = importlib.util.module_from_spec(importlib.util.spec_from_loader("inline
 _loader.exec_module(inline)
 
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit"}
+ANTIGRAVITY_EDIT_TOOLS = {"edit_file", "write_file"}
 COMMIT = re.compile(r"\bcommit\b")
 STAGED = "Staged in {root} (the copy `git commit` commits; `git add` the fixed file to replace it):"
 REFUSAL = """\
@@ -92,13 +93,35 @@ def toplevel(directory):
     return os.path.realpath(res.stdout.decode(errors="surrogateescape").rstrip("\n"))
 
 
+def is_antigravity(event):
+    return "hookEventName" in event
+
+
+def tool_info(event):
+    if is_antigravity(event):
+        tc = event.get("toolCall") or {}
+        if not isinstance(tc, dict):
+            raise HookError("toolCall is not an object")
+        args = tc.get("args") or {}
+        if not isinstance(args, dict):
+            raise HookError("toolCall.args is not an object")
+        return tc.get("name"), args
+    return event.get("tool_name"), event.get("tool_input")
+
+
 def edited(event):
     """[(root, paths, False)] for a PostToolUse event: the edited covered file, or nothing for another file or tool."""
-    if event.get("tool_name") not in EDIT_TOOLS:
-        return []
-    file_path = event["tool_input"]["file_path"]
+    tool, args = tool_info(event)
+    if is_antigravity(event):
+        if tool not in ANTIGRAVITY_EDIT_TOOLS:
+            return []
+        file_path = args["Path"]
+    else:
+        if tool not in EDIT_TOOLS:
+            return []
+        file_path = args["file_path"]
     if not isinstance(file_path, str):
-        raise HookError("tool_input.file_path is not a string")
+        raise HookError("edited file path is not a string")
     path = os.path.realpath(os.path.join(event.get("cwd") or os.getcwd(), file_path))
     if not inline.covered(Path(path).as_posix(), lambda name: Path(name).read_bytes().decode(errors="replace")):
         return []
@@ -107,16 +130,22 @@ def edited(event):
 
 
 def committed(event):
-    """[(root, None, True)] for a PreToolUse Bash event that commits: the tree the command commits in.
+    """[(root, None, True)] for a PreToolUse Bash/run_command event that commits: the tree the command commits in.
 
     That is the tree at `<dir>` when the command starts with `cd <dir>`, and the tree at cwd otherwise, so a
     person's uncommitted work in cwd never blocks a commit made in another tree. True asks for the staged copy too.
     """
-    if event.get("tool_name") != "Bash":
-        return []
-    command = event["tool_input"]["command"]
+    tool, args = tool_info(event)
+    if is_antigravity(event):
+        if tool != "run_command":
+            return []
+        command = args["CommandLine"]
+    else:
+        if tool != "Bash":
+            return []
+        command = args["command"]
     if not isinstance(command, str):
-        raise HookError("tool_input.command is not a string")
+        raise HookError("shell command is not a string")
     if not COMMIT.search(command):
         return []
     cwd = event["cwd"]
@@ -134,7 +163,13 @@ def committed(event):
 def stopped(event):
     """[(root, None, True)] for a Stop or SubagentStop event: the tree at cwd, staged copy too, or nothing when the
     stop loop guard is set."""
-    if event.get("stop_hook_active"):
+    if is_antigravity(event):
+        if event.get("continuationActive"):
+            return []
+        reason = event.get("terminationReason")
+        if reason and reason != "NO_TOOL_CALL":
+            return []
+    elif event.get("stop_hook_active"):
         return []
     return [(toplevel(event["cwd"]), None, True)]
 
@@ -144,7 +179,7 @@ HANDLERS = {"PostToolUse": edited, "PreToolUse": committed, "Stop": stopped, "Su
 
 def check(event):
     """The refusal text for the event, or None when there is nothing to refuse."""
-    name = event["hook_event_name"]
+    name = event["hookEventName"] if is_antigravity(event) else event["hook_event_name"]
     handler = HANDLERS.get(name)
     if handler is None:
         return None
@@ -175,6 +210,19 @@ def main():
         note = " ".join((str(e) if isinstance(e, HookError) else f"{type(e).__name__}: {e}").split())
         print(f"inline-comments-hook: {note}; nothing was checked", file=sys.stderr)
         sys.exit(1)
+    if is_antigravity(event):
+        name = event.get("hookEventName")
+        if not refusal:
+            print("{}")
+        elif name == "PreToolUse":
+            print(json.dumps({"decision": "deny", "reason": refusal}))
+        elif name == "Stop":
+            print(json.dumps({"decision": "continue", "reason": refusal}))
+        elif name == "PostToolUse":
+            print(json.dumps({"overwriteResult": refusal}))
+        else:
+            print("{}")
+        sys.exit(0)
     if refusal:
         print(refusal, file=sys.stderr)
         sys.exit(2)

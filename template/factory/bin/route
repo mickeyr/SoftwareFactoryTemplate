@@ -18,10 +18,42 @@ import portable  # noqa: E402
 
 FACTORY = Path(__file__).resolve().parents[1]
 CONFIG = json.loads((FACTORY / "config.json").read_text())
+ANTIGRAVITY_TIERS = {"inherit", "pro", "flash", "flash_lite"}
 
 
 class RouteError(Exception):
     pass
+
+
+def antigravity_agents(risk, surfaces, config):
+    """Resolve risk- and surface-based Antigravity tiers from config `antigravity`, or None when unset."""
+    cfg = config.get("antigravity")
+    if not cfg:
+        return None
+    routing = cfg.get("routing") or {}
+    entry = routing.get(risk)
+    if not isinstance(entry, dict):
+        raise RouteError(f"risk {risk!r} isn't in config.json antigravity.routing ({', '.join(routing)})")
+    reviewers = dict(entry.get("reviewers") or {})
+    surface_map = cfg.get("surface_reviewers") or {}
+    for surface in surfaces:
+        extra = surface_map.get(surface)
+        if extra is None:
+            raise RouteError(f"surface {surface!r} isn't in config.json antigravity.surface_reviewers "
+                             f"({', '.join(surface_map)})")
+        for reviewer, tier in extra.items():
+            if isinstance(tier, dict):
+                resolved = tier.get(risk)
+                if resolved is None:
+                    raise RouteError(f"antigravity.surface_reviewers.{surface}.{reviewer} has no entry for risk {risk!r}")
+                reviewers[reviewer] = resolved
+            else:
+                reviewers[reviewer] = tier
+    roles = {k: v for k, v in entry.items() if k != "reviewers"}
+    for role, tier in [*roles.items(), *((f"reviewer-{r}", t) for r, t in reviewers.items())]:
+        if tier not in ANTIGRAVITY_TIERS:
+            raise RouteError(f"antigravity tier {tier!r} for {role} isn't one of {', '.join(sorted(ANTIGRAVITY_TIERS))}")
+    return {**roles, "reviewers": reviewers}
 
 
 def agents_for(risk, surfaces, config):
@@ -30,7 +62,8 @@ def agents_for(risk, surfaces, config):
     A `surface_reviewers` entry is either `{reviewer: model}` for every risk,
     or `{risk: {reviewer: model}}` when the model depends on the job's risk.
     `builder_models` maps a risk to the builder's model; without it the
-    builder keeps its agent file's model.
+    builder keeps its agent file's model. When `antigravity` is configured,
+    its risk- and surface-based tiers are included under `antigravity`.
     """
     base = config["routing"].get(risk)
     if base is None:
@@ -50,6 +83,9 @@ def agents_for(risk, surfaces, config):
     builder = config.get("builder_models", {}).get(risk)
     if builder:
         agents["builder"] = builder
+    ag = antigravity_agents(risk, surfaces, config)
+    if ag is not None:
+        agents["antigravity"] = ag
     return agents
 
 

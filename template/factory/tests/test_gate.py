@@ -522,6 +522,93 @@ class GateModesTest(GateTestCase):
         self.assertIn(f"- .worktrees/other-job: {FOREIGN_LINE}", err)
         self.assertIn("factory/bin/gate test-job --checks", err)
 
+    def agy_transcript(self, content):
+        transcript = Path(self.tmp.name) / "agy-transcript.jsonl"
+        transcript.write_text(json.dumps({"step_index": 0, "type": "USER_INPUT", "content": content}) + "\n")
+        return str(transcript)
+
+    def test_antigravity_hook_blocks_when_checks_fail(self):
+        self.fake_checks("boom", code=1)
+        t = self.agy_transcript("Job: test-job. Job folder: /x/factory/jobs/test-job/. Build round 1.")
+        payload = {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL",
+                   "continuationActive": False, "transcriptPath": t}
+        code, out, err = self.run_mode(gate.hook, stdin=json.dumps(payload))
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual(result["decision"], "continue")
+        self.assertIn("factory/checks.sh fails", result["reason"])
+        self.assertIn("boom", result["reason"])
+
+    def test_antigravity_hook_blocks_on_foreign_worktree(self):
+        self.fake_checks(FOREIGN_LINE)
+        t = self.agy_transcript("Job: test-job. Job folder: /x/factory/jobs/test-job/. Scratch: /s/test-job/builder/.")
+        payload = {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL",
+                   "continuationActive": False, "transcriptPath": t}
+        code, out, err = self.run_mode(gate.hook, stdin=json.dumps(payload))
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual(result["decision"], "continue")
+        self.assertIn(f"- .worktrees/other-job: {FOREIGN_LINE}", result["reason"])
+
+    def test_antigravity_hook_allows_when_checks_pass(self):
+        self.fake_checks(self.own_line())
+        t = self.agy_transcript("Job: test-job. Job folder: /x/factory/jobs/test-job/. Build round 1.")
+        payload = {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL",
+                   "continuationActive": False, "transcriptPath": t}
+        code, out, err = self.run_mode(gate.hook, stdin=json.dumps(payload))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {})
+
+    def test_antigravity_hook_allows_when_continuation_active(self):
+        self.fake_checks("should not run", code=1)
+        t = self.agy_transcript("Job: test-job. Job folder: /x/factory/jobs/test-job/. Build round 1.")
+        payload = {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL",
+                   "continuationActive": True, "transcriptPath": t}
+        code, out, _ = self.run_mode(gate.hook, stdin=json.dumps(payload))
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out), {})
+        self.assertFalse((self.fake / "checks-env").exists())
+
+    def test_antigravity_hook_allows_on_non_normal_termination(self):
+        self.fake_checks("should not run", code=1)
+        t = self.agy_transcript("Job: test-job. Job folder: /x/factory/jobs/test-job/. Build round 1.")
+        for reason in ("USER_CANCELED", "ERROR", "MAX_INVOCATIONS"):
+            with self.subTest(reason=reason):
+                payload = {"hookEventName": "Stop", "terminationReason": reason,
+                           "continuationActive": False, "transcriptPath": t}
+                code, out, _ = self.run_mode(gate.hook, stdin=json.dumps(payload))
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(out), {})
+        self.assertFalse((self.fake / "checks-env").exists())
+
+    def test_antigravity_hook_ignores_non_builder_conversations(self):
+        self.fake_checks("should not run", code=1)
+        prompts = [
+            "Help me fix a bug in main.py",
+            "/factory run",
+            "Job: test-job. Job folder: /x/factory/jobs/test-job/. Scratch: /s/test-job/intake/.",
+            "Job: test-job. Job folder: /x/factory/jobs/test-job/. Scratch: /s/test-job/reviewer-code/. Review round 1.",
+            "Job: no-such-job. Job folder: /x/factory/jobs/no-such-job/. Build round 1.",
+        ]
+        for prompt in prompts:
+            with self.subTest(prompt=prompt):
+                t = self.agy_transcript(prompt)
+                payload = {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL",
+                           "continuationActive": False, "transcriptPath": t}
+                code, out, _ = self.run_mode(gate.hook, stdin=json.dumps(payload))
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(out), {})
+        self.assertFalse((self.fake / "checks-env").exists())
+
+    def test_antigravity_hook_allows_when_transcript_missing(self):
+        self.fake_checks("should not run", code=1)
+        payload = {"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL",
+                   "continuationActive": False, "transcriptPath": str(Path(self.tmp.name) / "missing.jsonl")}
+        code, out, _ = self.run_mode(gate.hook, stdin=json.dumps(payload))
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out), {})
+        self.assertFalse((self.fake / "checks-env").exists())
+
 
 
 if __name__ == "__main__":
