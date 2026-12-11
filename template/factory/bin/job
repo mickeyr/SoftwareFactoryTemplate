@@ -33,6 +33,9 @@ Usage:
                                  set an open issue's priority and sprint on the board
   job board roll                 move every open `factory` issue whose sprint has ended into the current sprint
   job feedback <job>             needs-human → build, with your feedback (stdin) as feedback-<k>.md
+  job approve <job> [--sha <40-hex>] [--json]
+                                 needs-human → merge the job's open PR via the forge API
+                                 (pinned to head SHA if given) and advance to merged
   job reject <job>               needs-info or needs-human → rejected, with your reason (stdin) as rejection.md
   job pr <job>                   the job's pull request as `<number> <url>`; opens it as a draft
                                  from the job branch when the branch has none
@@ -1341,11 +1344,15 @@ def mark_ready(number):
     """Mark a draft PR ready. GitHub's REST API has no call for it; the cloud
     session proxy adds one, and elsewhere `gh pr ready` works."""
     pr = api_json(f"pulls/{number}")
-    if not pr["draft"]:
-        return
     if GITEA:
-        api(f"pulls/{number}", "-X", "PATCH", "-f", f"title={gitea.ready_title(pr['title'])}")
-    elif os.environ.get("CLAUDE_CODE_REMOTE") == "true":
+        title = pr.get("title") or ""
+        ready = gitea.ready_title(title)
+        if ready != title:
+            api(f"pulls/{number}", "-X", "PATCH", "-f", f"title={ready}")
+        return
+    if not pr.get("draft"):
+        return
+    if os.environ.get("CLAUDE_CODE_REMOTE") == "true":
         api(f"pulls/{number}/ccr/ready_for_review", "-X", "POST")
     else:
         gh("pr", "ready", str(number), "--repo", repo())
@@ -2515,6 +2522,64 @@ def cmd_feedback(job, text):
     print(f"{job['id']}: feedback-{k}.md, round {job['round']}")
 
 
+def cmd_approve(job, expected_sha=None, as_json=False):
+    """Merge a needs-human job's open PR directly on the forge and advance to merged."""
+    require(job["stage"] == "needs-human", f"{job['id']} is in {job['stage']}, not needs-human")
+    require(job["pr"], f"{job['id']} has no pull request")
+    want = None
+    if expected_sha is not None:
+        want = expected_sha.strip().lower() if isinstance(expected_sha, str) else ""
+        require(bool(re.fullmatch(r"[0-9a-f]{1,40}", want)), f"invalid expected SHA {expected_sha!r}")
+
+    def finish(already_merged, sha, message):
+        moved = advance(sync(job), "merged")
+        save(moved)
+        result = {"id": moved["id"], "pr": moved["pr"], "sha": sha,
+                  "merged": True, "already_merged": already_merged, "stage": moved["stage"]}
+        print(json.dumps(result) if as_json else message)
+        return result
+
+    pr = api_json(f"pulls/{job['pr']}")
+    if pr.get("merged"):
+        head_sha = ((pr.get("head") or {}).get("sha") or "").strip().lower() or None
+        return finish(True, head_sha, f"{job['id']}: PR #{job['pr']} was already merged")
+    require(pr.get("state") == "open", f"PR #{job['pr']} is {pr.get('state') or 'not open'}, not open")
+    raw_sha = (pr.get("head") or {}).get("sha")
+    head_sha = raw_sha.strip().lower() if isinstance(raw_sha, str) else ""
+    require(bool(re.fullmatch(r"[0-9a-f]{1,40}", head_sha)), f"PR #{job['pr']} has no valid head SHA")
+    if want is not None:
+        require(head_sha == want, f"PR #{job['pr']} head SHA mismatch: expected {want}, got {head_sha}")
+    if pr.get("draft") or (GITEA and (pr.get("title") or "").startswith(gitea.DRAFT_PREFIX)):
+        mark_ready(job["pr"])
+    api(f"pulls/{job['pr']}/merge", "-X", "PUT",
+        "-f", f"merge_method={CONFIG['merge_method']}", "-f", f"sha={head_sha}")
+    run(["git", "push", "origin", "--delete", job["branch"]], check=False)
+    return finish(False, head_sha, f"{job['id']}: merged PR #{job['pr']}")
+
+
+def parse_approve_args(args):
+    """Parse `approve <job> [--sha <40-hex>] [--json]` arguments."""
+    target, expected_sha, as_json = None, None, False
+    rest = list(args)
+    while rest:
+        arg = rest.pop(0)
+        if arg == "--json":
+            as_json = True
+        elif arg == "--sha":
+            if not rest or expected_sha is not None:
+                return None
+            expected_sha = rest.pop(0)
+        elif arg.startswith("--sha="):
+            if expected_sha is not None:
+                return None
+            expected_sha = arg.split("=", 1)[1]
+        elif arg.startswith("-") or target is not None:
+            return None
+        else:
+            target = arg
+    return None if target is None else (target, expected_sha, as_json)
+
+
 def cmd_reject(job, text):
     if job["stage"] not in WAITING:
         die(f"{job['id']} is in {job['stage']}, not needs-info or needs-human")
@@ -2597,6 +2662,12 @@ def main(argv):
             cmd_board(args)
         elif cmd == "feedback" and len(args) == 1:
             cmd_feedback(resolve(args[0]), sys.stdin.read())
+        elif cmd == "approve":
+            parsed = parse_approve_args(args)
+            if not parsed:
+                die(f"bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}")
+            target, expected_sha, as_json = parsed
+            cmd_approve(resolve(target), expected_sha=expected_sha, as_json=as_json)
         elif cmd == "reject" and len(args) == 1:
             cmd_reject(resolve(args[0]), sys.stdin.read())
         elif cmd == "pr" and len(args) == 1:

@@ -447,8 +447,41 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     name a DNS rebinding points at 127.0.0.1 still sends that name as Host,
     so any other Host is refused."""
 
+    def __init__(self, *args, directory=None, api=None, **kwargs):
+        self.api = api
+        super().__init__(*args, directory=directory, **kwargs)
+
     def log_message(self, *args):
         pass
+
+    def check_host(self):
+        port = self.server.server_port
+        hosts = self.headers.get_all("Host") or []
+        if len(hosts) != 1 or hosts[0].lower() not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+            self.send_error(403, f"Host must be 127.0.0.1:{port} or localhost:{port}; "
+                                 f"open http://127.0.0.1:{port}/dashboard.html")
+            return False
+        return True
+
+    def do_GET(self):
+        if not self.check_host():
+            return
+        if self.api is not None:
+            split = urllib.parse.urlsplit(self.path)
+            if self.api.handle_get(self, urllib.parse.unquote(split.path), urllib.parse.parse_qs(split.query)):
+                return
+        super().do_GET()
+
+    def do_POST(self):
+        if not self.check_host():
+            return
+        if self.api is None:
+            self.send_error(405)
+            return
+        split = urllib.parse.urlsplit(self.path)
+        if self.api.handle_post(self, urllib.parse.unquote(split.path), urllib.parse.parse_qs(split.query)):
+            return
+        self.send_error(404)
 
     def served_path(self):
         return urllib.parse.unquote(urllib.parse.urlsplit(self.path).path).removeprefix("/")
@@ -477,10 +510,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return False
 
     def send_head(self):
-        port = self.server.server_port
-        if self.headers.get("Host", "").lower() not in (f"127.0.0.1:{port}", f"localhost:{port}"):
-            self.send_error(403, f"Host must be 127.0.0.1:{port} or localhost:{port}; "
-                                 f"open http://127.0.0.1:{port}/dashboard.html")
+        if not self.check_host():
             return None
         rel = self.served_path()
         if not SERVED.fullmatch(rel) or not self.is_safe_file(rel):
@@ -512,13 +542,15 @@ class Server(http.server.ThreadingHTTPServer):
         self.server_name, self.server_port = self.server_address[:2]
 
 
-def listen(port, root):
-    return Server(("127.0.0.1", port), functools.partial(Handler, directory=str(root)))
+def listen(port, root, api=None):
+    return Server(("127.0.0.1", port), functools.partial(Handler, directory=str(root), api=api))
 
 
 def serve_local(port):
+    import dashboard_api
+    api = dashboard_api.LocalAPI(FACTORY)
     try:
-        server = listen(port, FACTORY)
+        server = listen(port, FACTORY, api=api)
     except OSError as e:
         sys.exit(f"store: can't serve on 127.0.0.1:{port}: {e}")
     print(f"http://127.0.0.1:{port}/dashboard.html  (this machine's jobs; Ctrl-C stops)", flush=True)

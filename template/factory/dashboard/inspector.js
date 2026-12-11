@@ -1,9 +1,11 @@
 import {
+  countIntakeFiles,
   fetchJobFiles,
   fetchJobProof,
   fetchText,
   formatCost,
   isCostUnknown,
+  postApi,
   safeExternalUrl,
   verdictOf,
 } from './api.js';
@@ -21,10 +23,16 @@ import {
   jobRisk,
   updatingDuration,
 } from './pipeline.js';
-import { isLocalMode } from './state.js';
+import { isAnswered, isLocalMode, markAnswered } from './state.js';
+
+const SHA_40_RE = /^[0-9a-f]{40}$/;
 
 let actionBarRenderer = null;
 let diffRenderer = null;
+
+const composerDrafts = new Map(); // "<jobId>:<stage>" -> string
+const lastAnswerUrls = new Map(); // jobId -> safe external URL
+const reviewedDiffShas = new Map(); // jobId -> 40-char lowercase hex sha
 
 export function registerActionBarRenderer(fn) {
   actionBarRenderer = typeof fn === 'function' ? fn : null;
@@ -36,6 +44,62 @@ export function registerDiffRenderer(fn) {
 
 export function hasDiffRenderer() {
   return typeof diffRenderer === 'function';
+}
+
+export function setReviewedDiffSha(jobId, sha) {
+  if (typeof jobId !== 'string' || !jobId) return false;
+  if (sha === null || sha === undefined || sha === '') {
+    reviewedDiffShas.delete(jobId);
+    return true;
+  }
+  const normalized = String(sha).trim().toLowerCase();
+  if (!SHA_40_RE.test(normalized)) return false;
+  reviewedDiffShas.set(jobId, normalized);
+  return true;
+}
+
+export function getReviewedDiffSha(jobId) {
+  return reviewedDiffShas.get(jobId) || null;
+}
+
+export function getComposerDraft(jobId, stage = 'needs-human') {
+  return composerDrafts.get(`${jobId}:${stage}`) || '';
+}
+
+export function appendToFeedback(snippet) {
+  const text = typeof snippet === 'string' ? snippet : '';
+  if (!text) return false;
+
+  const textarea =
+    typeof document !== 'undefined'
+      ? document.querySelector('#inspector-action-bar textarea[data-composer="feedback"]')
+      : null;
+
+  if (textarea) {
+    const cur = textarea.value;
+    const next = !cur ? text : cur.endsWith('\n') ? `${cur}${text}` : `${cur}\n${text}`;
+    textarea.value = next;
+    textarea.removeAttribute('aria-invalid');
+    const draftKey = textarea.dataset.draftKey;
+    if (draftKey) {
+      composerDrafts.set(draftKey, next);
+    }
+    textarea.focus();
+    if (typeof textarea.setSelectionRange === 'function') {
+      textarea.setSelectionRange(next.length, next.length);
+    }
+    return true;
+  }
+
+  if (lastOpenedJobId) {
+    const draftKey = `${lastOpenedJobId}:needs-human`;
+    const cur = composerDrafts.get(draftKey) || '';
+    const next = !cur ? text : cur.endsWith('\n') ? `${cur}${text}` : `${cur}\n${text}`;
+    composerDrafts.set(draftKey, next);
+    return true;
+  }
+
+  return false;
 }
 
 const inspectorCache = {
@@ -341,7 +405,23 @@ export function resolveRoundVerdict(job, roundNum, verdictsByRound, firstLines) 
   return { gate, reviews, reviewers };
 }
 
+function resolveJobIntakeCount(job, state, files = inspectorCache.files) {
+  if (Array.isArray(files) && files.length > 0 && inspectorCache.jobId === job?.id) {
+    return countIntakeFiles(files);
+  }
+  const fromState = state?.intakeCounts?.[job?.id];
+  if (Number.isInteger(fromState) && fromState >= 0) return fromState;
+  return 0;
+}
+
 export function computeInspectorSignature(activeJob, curState, curTab, activeFile, cache, flags) {
+  const intakeCount =
+    Array.isArray(cache?.files) && cache.files.length > 0
+      ? countIntakeFiles(cache.files)
+      : curState?.intakeCounts?.[activeJob.id];
+  const answered =
+    activeJob.stage === 'needs-info' ? isAnswered(activeJob, intakeCount) : false;
+
   return JSON.stringify({
     id: activeJob.id,
     title: activeJob.title,
@@ -381,6 +461,9 @@ export function computeInspectorSignature(activeJob, curState, curTab, activeFil
     loading: cache.loading,
     error: cache.error,
     writable: curState.capabilities?.writable,
+    mergeMethod: curState.capabilities?.merge_method || '',
+    answered,
+    reviewedSha: reviewedDiffShas.get(activeJob.id) || '',
     local: isLocalMode(curState),
     hasDiff: flags.hasDiff,
     hasActionBar: flags.hasActionBar,
@@ -423,12 +506,23 @@ function buildOverviewPane(job, state, handlers) {
     pane.appendChild(callout);
   } else if (job.stage === 'needs-info') {
     const intakeText = inspectorCache.texts.get('intake.md');
+    const answered = isAnswered(job, resolveJobIntakeCount(job, state));
     const callout = document.createElement('section');
-    callout.className = 'callout callout-info';
+    callout.className = answered ? 'callout callout-answered' : 'callout callout-info';
+
+    const head = document.createElement('div');
+    head.className = 'callout-head';
     const h3 = document.createElement('h3');
     h3.className = 'callout-title';
-    h3.textContent = 'Waiting for author answer';
-    callout.appendChild(h3);
+    h3.textContent = answered ? 'Intake questions answered' : 'Waiting for author answer';
+    head.appendChild(h3);
+    if (answered) {
+      const badge = document.createElement('span');
+      badge.className = 'pill pill-answered';
+      badge.textContent = 'Answered — ready for /factory run';
+      head.appendChild(badge);
+    }
+    callout.appendChild(head);
 
     const body = document.createElement('div');
     body.className = 'md';
@@ -797,6 +891,613 @@ async function loadInspectorData(job, state, onLoaded) {
   }
 }
 
+// ---- Native Confirmation Dialogs & Sticky Action Bar ----------------------
+
+function getModalRoot() {
+  return document.getElementById('modal-root') || document.body;
+}
+
+function restoreInspectorFocusIfLost() {
+  const inspectorEl = document.getElementById('inspector');
+  if (!inspectorEl || inspectorEl.hidden) return;
+  if (!document.activeElement || document.activeElement === document.body) {
+    const closeBtn = inspectorEl.querySelector('.inspector-close');
+    if (closeBtn) closeBtn.focus();
+  }
+}
+
+function openRejectDialog(job, ctx, onConfirmed) {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'confirm-dialog';
+  dialog.setAttribute('aria-labelledby', 'reject-dialog-title');
+
+  const header = document.createElement('div');
+  header.className = 'dialog-header';
+  const h1 = document.createElement('h1');
+  h1.id = 'reject-dialog-title';
+  h1.className = 'dialog-title';
+  h1.textContent = `Reject ${job.id}?`;
+  header.appendChild(h1);
+  dialog.appendChild(header);
+
+  const form = document.createElement('form');
+  form.className = 'dialog-form';
+  form.noValidate = true;
+
+  const body = document.createElement('div');
+  body.className = 'dialog-body';
+
+  const desc = document.createElement('p');
+  desc.className = 'dialog-desc';
+  desc.textContent = `This stops the job, marks it rejected, and posts the reason to Issue #${job.issue}.`;
+  body.appendChild(desc);
+
+  const field = document.createElement('div');
+  field.className = 'dialog-field';
+  const label = document.createElement('label');
+  label.htmlFor = 'reject-reason-input';
+  label.appendChild(document.createTextNode('Rejection reason '));
+  const reqMark = document.createElement('span');
+  reqMark.setAttribute('aria-hidden', 'true');
+  reqMark.textContent = '*';
+  label.appendChild(reqMark);
+
+  const textarea = document.createElement('textarea');
+  textarea.id = 'reject-reason-input';
+  textarea.name = 'reason';
+  textarea.className = 'dialog-textarea';
+  textarea.rows = 3;
+  textarea.required = true;
+  textarea.placeholder = 'Explain why this job should be rejected…';
+  textarea.setAttribute('aria-describedby', 'reject-reason-hint reject-dialog-error');
+
+  const hint = document.createElement('span');
+  hint.id = 'reject-reason-hint';
+  hint.className = 'dialog-hint';
+  hint.textContent = `Required. Recorded in rejection.md and posted on Issue #${job.issue}.`;
+
+  field.appendChild(label);
+  field.appendChild(textarea);
+  field.appendChild(hint);
+  body.appendChild(field);
+
+  const errEl = document.createElement('div');
+  errEl.id = 'reject-dialog-error';
+  errEl.className = 'dialog-error';
+  errEl.setAttribute('role', 'alert');
+  errEl.hidden = true;
+  body.appendChild(errEl);
+
+  form.appendChild(body);
+
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions';
+
+  const cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.className = 'btn';
+  cancelBtn.autofocus = true;
+  cancelBtn.setAttribute('autofocus', '');
+  cancelBtn.textContent = 'Cancel';
+  cancelBtn.addEventListener('click', () => {
+    if (!busy) dialog.close('cancel');
+  });
+
+  const confirmBtn = document.createElement('button');
+  confirmBtn.type = 'submit';
+  confirmBtn.className = 'btn btn-danger';
+  confirmBtn.textContent = 'Reject Job';
+
+  actions.appendChild(cancelBtn);
+  actions.appendChild(confirmBtn);
+  form.appendChild(actions);
+  dialog.appendChild(form);
+
+  let busy = false;
+
+  const setError = (msg) => {
+    if (msg) {
+      errEl.textContent = msg;
+      errEl.hidden = false;
+    } else {
+      errEl.textContent = '';
+      errEl.hidden = true;
+    }
+  };
+
+  textarea.addEventListener('input', () => {
+    textarea.removeAttribute('aria-invalid');
+    if (!errEl.hidden) setError('');
+  });
+
+  dialog.addEventListener('cancel', (event) => {
+    if (busy) event.preventDefault();
+  });
+
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (busy) return;
+    const reason = textarea.value.trim();
+    if (!reason) {
+      textarea.setAttribute('aria-invalid', 'true');
+      const msg = 'Enter a rejection reason before rejecting this job.';
+      setError(msg);
+      ctx.announce(msg, 'alert');
+      textarea.focus();
+      return;
+    }
+
+    busy = true;
+    setError('');
+    cancelBtn.disabled = true;
+    confirmBtn.disabled = true;
+    textarea.disabled = true;
+    confirmBtn.textContent = 'Rejecting…';
+
+    try {
+      await postApi(`/api/jobs/${encodeURIComponent(job.id)}/reject`, { reason });
+      composerDrafts.delete(`${job.id}:needs-human`);
+      composerDrafts.delete(`${job.id}:needs-info`);
+      busy = false;
+      dialog.close('confirmed');
+    } catch (err) {
+      busy = false;
+      cancelBtn.disabled = false;
+      confirmBtn.disabled = false;
+      textarea.disabled = false;
+      confirmBtn.textContent = 'Reject Job';
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      ctx.announce(msg, 'alert');
+      textarea.focus();
+    }
+  });
+
+  dialog.addEventListener('close', () => {
+    const result = dialog.returnValue;
+    dialog.returnValue = '';
+    dialog.remove();
+    if (result === 'confirmed' && typeof onConfirmed === 'function') {
+      onConfirmed();
+    }
+  });
+
+  getModalRoot().appendChild(dialog);
+  dialog.showModal();
+}
+
+function openApproveDialog(job, ctx, onConfirmed) {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'confirm-dialog';
+  dialog.setAttribute('aria-labelledby', 'approve-dialog-title');
+
+  const header = document.createElement('div');
+  header.className = 'dialog-header';
+  const h1 = document.createElement('h1');
+  h1.id = 'approve-dialog-title';
+  h1.className = 'dialog-title';
+  h1.textContent = `Approve & Merge PR #${job.pr}?`;
+  header.appendChild(h1);
+  dialog.appendChild(header);
+
+  const body = document.createElement('div');
+  body.className = 'dialog-body';
+
+  const mergeMethod = ctx.capabilities?.merge_method || 'squash';
+  const reviewedSha = reviewedDiffShas.get(job.id) || null;
+
+  const meta = document.createElement('dl');
+  meta.className = 'dialog-meta';
+
+  const addRow = (term, valueNode) => {
+    const dt = document.createElement('dt');
+    dt.textContent = term;
+    const dd = document.createElement('dd');
+    if (typeof valueNode === 'string') dd.textContent = valueNode;
+    else dd.appendChild(valueNode);
+    meta.appendChild(dt);
+    meta.appendChild(dd);
+  };
+
+  addRow('Pull Request', createExternalOrPlainLink(job.pr_url, `PR #${job.pr}`));
+
+  const branchCode = document.createElement('code');
+  branchCode.textContent = job.branch || '—';
+  addRow('Branch', branchCode);
+
+  const methodCode = document.createElement('code');
+  methodCode.textContent = mergeMethod;
+  addRow('Merge Method', methodCode);
+
+  const shaNode = document.createDocumentFragment();
+  if (reviewedSha) {
+    const shaCode = document.createElement('code');
+    shaCode.title = reviewedSha;
+    shaCode.textContent = reviewedSha.slice(0, 7);
+    shaNode.appendChild(shaCode);
+    shaNode.appendChild(document.createTextNode(' (pinned to reviewed diff)'));
+  } else {
+    shaNode.appendChild(
+      document.createTextNode(
+        hasDiffRenderer()
+          ? 'Not pinned — inspect the Diff tab to pin merge to the reviewed commit (otherwise the server pins to the live PR head SHA).'
+          : 'Server pins to the live PR head SHA on merge (inspect the Diff tab to pin to a reviewed commit once available).'
+      )
+    );
+  }
+  addRow('Commit SHA', shaNode);
+
+  body.appendChild(meta);
+
+  const note = document.createElement('p');
+  note.className = 'dialog-note';
+  note.textContent =
+    'Marks the PR ready if draft, merges directly via the forge API, deletes the remote branch, and advances the job to merged.';
+  body.appendChild(note);
+
+  const errEl = document.createElement('div');
+  errEl.id = 'approve-dialog-error';
+  errEl.className = 'dialog-error';
+  errEl.setAttribute('role', 'alert');
+  errEl.hidden = true;
+  body.appendChild(errEl);
+
+  dialog.appendChild(body);
+
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions';
+
+  const cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.className = 'btn';
+  cancelBtn.autofocus = true;
+  cancelBtn.setAttribute('autofocus', '');
+  cancelBtn.textContent = 'Cancel';
+  cancelBtn.addEventListener('click', () => {
+    if (!busy) dialog.close('cancel');
+  });
+
+  const confirmBtn = document.createElement('button');
+  confirmBtn.type = 'button';
+  confirmBtn.className = 'btn btn-approve';
+  confirmBtn.textContent = `Approve & Merge PR #${job.pr}`;
+
+  actions.appendChild(cancelBtn);
+  actions.appendChild(confirmBtn);
+  dialog.appendChild(actions);
+
+  let busy = false;
+  let mergeResult = null;
+
+  dialog.addEventListener('cancel', (event) => {
+    if (busy) event.preventDefault();
+  });
+
+  confirmBtn.addEventListener('click', async () => {
+    if (busy) return;
+    busy = true;
+    errEl.textContent = '';
+    errEl.hidden = true;
+    cancelBtn.disabled = true;
+    confirmBtn.disabled = true;
+    confirmBtn.textContent = `Merging PR #${job.pr}…`;
+
+    try {
+      const payload = reviewedSha ? { sha: reviewedSha } : {};
+      mergeResult = await postApi(`/api/jobs/${encodeURIComponent(job.id)}/approve`, payload);
+      composerDrafts.delete(`${job.id}:needs-human`);
+      busy = false;
+      dialog.close('confirmed');
+    } catch (err) {
+      busy = false;
+      cancelBtn.disabled = false;
+      confirmBtn.disabled = false;
+      confirmBtn.textContent = `Approve & Merge PR #${job.pr}`;
+      const msg = err instanceof Error ? err.message : String(err);
+      errEl.textContent = msg;
+      errEl.hidden = false;
+      ctx.announce(msg, 'alert');
+    }
+  });
+
+  dialog.addEventListener('close', () => {
+    const result = dialog.returnValue;
+    dialog.returnValue = '';
+    dialog.remove();
+    if (result === 'confirmed' && typeof onConfirmed === 'function') {
+      onConfirmed(mergeResult);
+    }
+  });
+
+  getModalRoot().appendChild(dialog);
+  dialog.showModal();
+}
+
+function updateActionBarDynamicState(actionBar, ctx) {
+  const banner = actionBar.querySelector('[data-slot="answered-banner"]');
+  if (!banner) return;
+
+  const intakeCount = resolveJobIntakeCount(ctx.job, ctx.state, ctx.files);
+  const answered = ctx.job.stage === 'needs-info' && isAnswered(ctx.job, intakeCount);
+  banner.hidden = !answered;
+  if (!answered) return;
+
+  const frag = document.createDocumentFragment();
+  const badge = document.createElement('span');
+  badge.className = 'pill pill-answered';
+  badge.textContent = 'Answered — ready for /factory run';
+  frag.appendChild(badge);
+
+  const commentUrl = lastAnswerUrls.get(ctx.job.id);
+  if (commentUrl) {
+    const link = createExternalOrPlainLink(commentUrl, 'View comment ↗');
+    link.className = 'answered-link';
+    frag.appendChild(link);
+  }
+
+  const note = document.createElement('span');
+  note.className = 'answered-note';
+  note.textContent = 'Follow-up comments can still be posted below.';
+  frag.appendChild(note);
+
+  banner.replaceChildren(frag);
+}
+
+function buildDefaultActionBar(actionBar, ctx) {
+  const { job } = ctx;
+  const isHuman = job.stage === 'needs-human';
+  const draftKey = `${job.id}:${job.stage}`;
+
+  const frag = document.createDocumentFragment();
+
+  if (!isHuman) {
+    const answeredBanner = document.createElement('div');
+    answeredBanner.className = 'answered-banner';
+    answeredBanner.dataset.slot = 'answered-banner';
+    answeredBanner.hidden = true;
+    frag.appendChild(answeredBanner);
+  }
+
+  const form = document.createElement('form');
+  form.className = 'action-bar-form';
+  form.noValidate = true;
+
+  const field = document.createElement('div');
+  field.className = 'action-bar-field';
+
+  const labelRow = document.createElement('div');
+  labelRow.className = 'action-bar-label-row';
+
+  const textareaId = isHuman ? 'action-feedback-text' : 'action-answer-text';
+  const hintId = isHuman ? 'action-feedback-hint' : 'action-answer-hint';
+  const errorId = 'action-bar-error';
+
+  const label = document.createElement('label');
+  label.htmlFor = textareaId;
+  label.className = 'action-bar-label';
+  label.textContent = isHuman ? 'Feedback for builder' : `Answer for Issue #${job.issue}`;
+
+  const hint = document.createElement('span');
+  hint.id = hintId;
+  hint.className = 'action-bar-hint';
+  hint.textContent = isHuman
+    ? 'Returns the job to build with your instructions.'
+    : 'Posts a comment on the issue without taking a concurrency slot.';
+
+  labelRow.appendChild(label);
+  labelRow.appendChild(hint);
+  field.appendChild(labelRow);
+
+  const textarea = document.createElement('textarea');
+  textarea.id = textareaId;
+  textarea.name = isHuman ? 'feedback' : 'answer';
+  textarea.className = 'action-bar-textarea';
+  textarea.rows = 3;
+  textarea.dataset.composer = isHuman ? 'feedback' : 'answer';
+  textarea.dataset.draftKey = draftKey;
+  textarea.placeholder = isHuman
+    ? 'Describe changes needed before merging…'
+    : 'Answer the intake questions…';
+  textarea.setAttribute('aria-describedby', `${hintId} ${errorId}`);
+  textarea.value = composerDrafts.get(draftKey) || '';
+  field.appendChild(textarea);
+
+  form.appendChild(field);
+
+  const errEl = document.createElement('div');
+  errEl.id = errorId;
+  errEl.className = 'action-bar-error';
+  errEl.setAttribute('role', 'alert');
+  errEl.hidden = true;
+  form.appendChild(errEl);
+
+  const controls = document.createElement('div');
+  controls.className = 'action-bar-controls';
+
+  const primaryGroup = document.createElement('div');
+  primaryGroup.className = 'action-bar-controls-primary';
+
+  const submitBtn = document.createElement('button');
+  submitBtn.type = 'submit';
+  submitBtn.className = 'btn btn-primary';
+  const idleSubmitLabel = isHuman ? 'Send Feedback to Build' : 'Post Answer to Issue';
+  submitBtn.textContent = idleSubmitLabel;
+  primaryGroup.appendChild(submitBtn);
+
+  let approveBtn = null;
+  if (isHuman && job.pr) {
+    approveBtn = document.createElement('button');
+    approveBtn.type = 'button';
+    approveBtn.className = 'btn btn-approve';
+    approveBtn.textContent = `Approve & Merge PR #${job.pr}`;
+    primaryGroup.appendChild(approveBtn);
+  }
+
+  controls.appendChild(primaryGroup);
+
+  const dangerGroup = document.createElement('div');
+  dangerGroup.className = 'action-bar-controls-danger';
+  const rejectBtn = document.createElement('button');
+  rejectBtn.type = 'button';
+  rejectBtn.className = 'btn btn-danger-outline';
+  rejectBtn.textContent = 'Reject Job';
+  dangerGroup.appendChild(rejectBtn);
+  controls.appendChild(dangerGroup);
+
+  form.appendChild(controls);
+  frag.appendChild(form);
+  actionBar.replaceChildren(frag);
+
+  let busy = false;
+
+  const setError = (msg) => {
+    if (msg) {
+      errEl.textContent = msg;
+      errEl.hidden = false;
+    } else {
+      errEl.textContent = '';
+      errEl.hidden = true;
+    }
+  };
+
+  const setBusy = (nextBusy, submitLabel = idleSubmitLabel) => {
+    busy = nextBusy;
+    textarea.disabled = nextBusy;
+    submitBtn.disabled = nextBusy;
+    submitBtn.textContent = submitLabel;
+    rejectBtn.disabled = nextBusy;
+    if (approveBtn) approveBtn.disabled = nextBusy;
+  };
+
+  textarea.addEventListener('input', () => {
+    composerDrafts.set(draftKey, textarea.value);
+    textarea.removeAttribute('aria-invalid');
+    if (!errEl.hidden) setError('');
+  });
+
+  textarea.addEventListener('keydown', (event) => {
+    if (event.isComposing) return;
+    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+      event.preventDefault();
+      form.requestSubmit();
+    }
+  });
+
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (busy) return;
+    const latestCtx = actionBar._ctx || ctx;
+    const text = textarea.value.trim();
+    if (!text) {
+      textarea.setAttribute('aria-invalid', 'true');
+      const msg = isHuman
+        ? 'Enter feedback before sending to build.'
+        : 'Enter an answer before posting to the issue.';
+      setError(msg);
+      latestCtx.announce(msg, 'alert');
+      textarea.focus();
+      return;
+    }
+
+    setError('');
+    setBusy(true, isHuman ? 'Sending feedback…' : 'Posting answer…');
+
+    try {
+      if (isHuman) {
+        await postApi(`/api/jobs/${encodeURIComponent(latestCtx.job.id)}/feedback`, { text });
+        composerDrafts.delete(draftKey);
+        textarea.value = '';
+        setBusy(false);
+        latestCtx.announce(`Feedback sent for ${latestCtx.job.id}. Job returned to build.`, 'polite');
+        await latestCtx.refreshNow();
+        restoreInspectorFocusIfLost();
+      } else {
+        const res = await postApi(`/api/jobs/${encodeURIComponent(latestCtx.job.id)}/answer`, { text });
+        composerDrafts.delete(draftKey);
+        textarea.value = '';
+        const safeUrl = safeExternalUrl(res?.comment_url);
+        if (safeUrl) {
+          lastAnswerUrls.set(latestCtx.job.id, safeUrl);
+        }
+        const intakeCount = resolveJobIntakeCount(latestCtx.job, latestCtx.state, latestCtx.files);
+        markAnswered(latestCtx.job, intakeCount);
+        setBusy(false);
+        updateActionBarDynamicState(actionBar, latestCtx);
+        latestCtx.announce(
+          `Answer posted to Issue #${latestCtx.job.issue}. Ready for /factory run.`,
+          'polite'
+        );
+        latestCtx.refreshNow();
+      }
+    } catch (err) {
+      setBusy(false);
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      latestCtx.announce(msg, 'alert');
+      textarea.focus();
+    }
+  });
+
+  rejectBtn.addEventListener('click', () => {
+    if (busy) return;
+    const latestCtx = actionBar._ctx || ctx;
+    openRejectDialog(latestCtx.job, latestCtx, async () => {
+      latestCtx.announce(`Job ${latestCtx.job.id} rejected.`, 'polite');
+      await latestCtx.refreshNow();
+      restoreInspectorFocusIfLost();
+    });
+  });
+
+  if (approveBtn) {
+    approveBtn.addEventListener('click', () => {
+      if (busy) return;
+      const latestCtx = actionBar._ctx || ctx;
+      openApproveDialog(latestCtx.job, latestCtx, async (res) => {
+        const msg = res?.already_merged
+          ? `PR #${latestCtx.job.pr} was already merged; ${latestCtx.job.id} marked merged.`
+          : `Approved and merged PR #${latestCtx.job.pr}.`;
+        latestCtx.announce(msg, 'polite');
+        await latestCtx.refreshNow();
+        restoreInspectorFocusIfLost();
+      });
+    });
+  }
+}
+
+function syncActionBar(actionBar, ctx) {
+  actionBar._ctx = ctx;
+
+  if (actionBarRenderer) {
+    delete actionBar.dataset.barKey;
+    actionBar.replaceChildren();
+    actionBar.hidden = true;
+    actionBarRenderer(actionBar, ctx);
+    if (actionBar.childNodes.length > 0) {
+      actionBar.hidden = false;
+    }
+    return;
+  }
+
+  const eligible =
+    Boolean(ctx.capabilities?.writable) &&
+    (ctx.job.stage === 'needs-human' || ctx.job.stage === 'needs-info');
+
+  if (!eligible) {
+    actionBar.hidden = true;
+    delete actionBar.dataset.barKey;
+    actionBar.replaceChildren();
+    return;
+  }
+
+  const barKey = `${ctx.job.id}|${ctx.job.stage}|${ctx.job.pr || ''}`;
+  if (actionBar.dataset.barKey !== barKey) {
+    actionBar.dataset.barKey = barKey;
+    buildDefaultActionBar(actionBar, ctx);
+  }
+  updateActionBarDynamicState(actionBar, ctx);
+  actionBar.hidden = false;
+}
+
 export function renderInspector(container, state, handlers) {
   const scrim = document.getElementById('inspector-scrim');
   const jobId = state.selectedJobId;
@@ -855,7 +1556,7 @@ export function renderInspector(container, state, handlers) {
 
     const sig = computeInspectorSignature(activeJob, curState, curTab, activeFile, inspectorCache, {
       hasDiff: hasDiffRenderer(),
-      hasActionBar: Boolean(actionBarRenderer),
+      hasActionBar: Boolean(actionBarRenderer) || Boolean(curState.capabilities?.writable),
     });
 
     if (sig === lastRenderedSignature && !shouldFocusClose) {
@@ -863,8 +1564,17 @@ export function renderInspector(container, state, handlers) {
     }
     lastRenderedSignature = sig;
 
-    const frag = document.createDocumentFragment();
-    frag.appendChild(createHeader(activeJob, curState, curTab, handlers));
+    const existingHeader = container.querySelector(':scope > .inspector-header');
+    const existingActionBar = container.querySelector(':scope > #inspector-action-bar');
+    const focusedTabId =
+      existingHeader &&
+      document.activeElement &&
+      existingHeader.contains(document.activeElement) &&
+      document.activeElement.classList?.contains('inspector-tab')
+        ? document.activeElement.id
+        : null;
+
+    const newHeader = createHeader(activeJob, curState, curTab, handlers);
 
     const body = document.createElement('div');
     body.className = 'inspector-body';
@@ -891,37 +1601,42 @@ export function renderInspector(container, state, handlers) {
       body.appendChild(buildOverviewPane(activeJob, curState, handlers));
     }
 
-    frag.appendChild(body);
+    const actionCtx = {
+      job: activeJob,
+      state: curState,
+      capabilities: curState.capabilities,
+      files: inspectorCache.files,
+      proof: inspectorCache.proof,
+      refreshNow: handlers.onRefresh,
+      announce: handlers.onAnnounce,
+      closeInspector: handlers.onClose,
+    };
 
-    const actionBar = document.createElement('div');
-    actionBar.className = 'inspector-action-bar';
-    actionBar.id = 'inspector-action-bar';
-    actionBar.hidden = true;
-    if (actionBarRenderer) {
-      actionBarRenderer(actionBar, {
-        job: activeJob,
-        state: curState,
-        capabilities: curState.capabilities,
-        files: inspectorCache.files,
-        proof: inspectorCache.proof,
-        refreshNow: handlers.onRefresh,
-        announce: handlers.onAnnounce,
-        closeInspector: handlers.onClose,
-      });
-      if (actionBar.childNodes.length > 0) {
-        actionBar.hidden = false;
-      }
+    if (existingHeader && existingBody && existingActionBar) {
+      existingHeader.replaceWith(newHeader);
+      existingBody.replaceWith(body);
+      syncActionBar(existingActionBar, actionCtx);
+    } else {
+      const actionBar = document.createElement('div');
+      actionBar.className = 'inspector-action-bar';
+      actionBar.id = 'inspector-action-bar';
+      actionBar.hidden = true;
+      syncActionBar(actionBar, actionCtx);
+      container.replaceChildren(newHeader, body, actionBar);
     }
-    frag.appendChild(actionBar);
-
-    container.replaceChildren(frag);
 
     if (shouldFocusClose) {
       shouldFocusClose = false;
       const closeBtn = container.querySelector('.inspector-close');
       if (closeBtn) closeBtn.focus();
-    } else if (prevScrollTop > 0) {
-      body.scrollTop = prevScrollTop;
+    } else {
+      if (focusedTabId) {
+        const nextTabBtn = document.getElementById(focusedTabId);
+        if (nextTabBtn && newHeader.contains(nextTabBtn)) nextTabBtn.focus();
+      }
+      if (prevScrollTop > 0) {
+        body.scrollTop = prevScrollTop;
+      }
     }
   };
 

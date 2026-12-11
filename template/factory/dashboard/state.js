@@ -2,6 +2,7 @@ import { JOB_ID_RE } from './api.js';
 
 const VIEW_MODE_KEY = 'factory-dashboard-view-mode';
 const COLOR_SCHEME_KEY = 'color-scheme';
+const ANSWERED_KEY = 'factory-dashboard-answered';
 const VALID_ROUTES = new Set(['active', 'backlog', 'history']);
 const VALID_TABS = new Set(['overview', 'diff', 'notes']);
 
@@ -130,7 +131,112 @@ let currentState = {
   backlog: null,
   escalationSummaries: {},
   roundVerdicts: {},
+  intakeCounts: {},
+  answeredVersion: 0,
 };
+
+let memoryAnswered = {};
+
+function hasLocalStorage() {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage !== null;
+  } catch {
+    return false;
+  }
+}
+
+function readAnsweredMap() {
+  if (!hasLocalStorage()) return { ...memoryAnswered };
+  const raw = readStorage(ANSWERED_KEY);
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeAnsweredMap(map) {
+  memoryAnswered = { ...map };
+  if (!hasLocalStorage()) return;
+  if (Object.keys(map).length === 0) {
+    writeStorage(ANSWERED_KEY, null);
+  } else {
+    writeStorage(ANSWERED_KEY, JSON.stringify(map));
+  }
+}
+
+function resolveIntakeCount(job, intakeCount) {
+  if (Number.isInteger(intakeCount) && intakeCount >= 0) return intakeCount;
+  if (Number.isInteger(job?.intakeCount) && job.intakeCount >= 0) return job.intakeCount;
+  if (Number.isInteger(job?.intake_count) && job.intake_count >= 0) return job.intake_count;
+  const fromState = currentState.intakeCounts?.[job?.id];
+  if (Number.isInteger(fromState) && fromState >= 0) return fromState;
+  return 0;
+}
+
+export function answeredKey(job, intakeCount) {
+  return `${job.id}|${job.started || ''}|${resolveIntakeCount(job, intakeCount)}`;
+}
+
+export function markAnswered(job, intakeCount) {
+  if (!job || typeof job !== 'object' || !job.id) return false;
+  if (job.stage && job.stage !== 'needs-info') return false;
+  const count = resolveIntakeCount(job, intakeCount);
+  const map = readAnsweredMap();
+  map[job.id] = `${job.id}|${job.started || ''}|${count}`;
+  writeAnsweredMap(map);
+  const nextCounts =
+    Number.isInteger(intakeCount) && intakeCount >= 0
+      ? { ...currentState.intakeCounts, [job.id]: intakeCount }
+      : currentState.intakeCounts;
+  store.setState({
+    intakeCounts: nextCounts,
+    answeredVersion: (currentState.answeredVersion || 0) + 1,
+  });
+  return true;
+}
+
+export function isAnswered(job, intakeCount) {
+  if (!job || typeof job !== 'object' || !job.id) return false;
+  const map = readAnsweredMap();
+  const stored = map[job.id];
+  if (!stored) return false;
+  if (job.stage !== 'needs-info') {
+    delete map[job.id];
+    writeAnsweredMap(map);
+    return false;
+  }
+  return stored === answeredKey(job, intakeCount);
+}
+
+export function pruneAnsweredJobs(jobs, intakeCounts = null) {
+  const map = readAnsweredMap();
+  const keys = Object.keys(map);
+  if (keys.length === 0) return;
+  const byId = new Map((Array.isArray(jobs) ? jobs : []).map((j) => [j.id, j]));
+  let changed = false;
+  for (const id of keys) {
+    const job = byId.get(id);
+    if (!job || job.stage !== 'needs-info') {
+      delete map[id];
+      changed = true;
+      continue;
+    }
+    const knownCount = intakeCounts && Number.isInteger(intakeCounts[id]) ? intakeCounts[id] : null;
+    if (knownCount !== null) {
+      const expected = `${job.id}|${job.started || ''}|${knownCount}`;
+      if (map[id] !== expected) {
+        delete map[id];
+        changed = true;
+      }
+    }
+  }
+  if (changed) {
+    writeAnsweredMap(map);
+  }
+}
 
 const listeners = new Set();
 
@@ -217,6 +323,12 @@ export const store = {
 };
 
 if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (event) => {
+    if (event.key === ANSWERED_KEY || event.key === null) {
+      store.setState({ answeredVersion: (currentState.answeredVersion || 0) + 1 });
+    }
+  });
+
   window.addEventListener('hashchange', () => {
     const parsed = parseLocationHash(window.location.hash);
     const patch = {};
