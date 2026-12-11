@@ -4254,5 +4254,281 @@ class IssuesOtherAndEnqueueTest(JobFilesTest):
             self.assertNotIn("POST repos/o/r/issues/404/labels", self.gh.keys())
 
 
+class DiffTest(JobFilesTest):
+    """`job.parse_unified_diff` and `job diff <job> --json`."""
+
+    SHA = "1" * 40
+    GITEA_SHA = "2" * 40
+
+    def run_cmd(self, argv):
+        return UpdateTest.update(self, argv)
+
+    @staticmethod
+    def sh(cwd, *args):
+        res = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise AssertionError(f"git {' '.join(args)}: {res.stderr}")
+        return res
+
+    def test_diff_from_local_worktree_parses_hunks_and_where_to_look(self):
+        env_patch = mock.patch.dict(os.environ, {
+            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
+        })
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        upstream, main_repo = root / "upstream", root / "main"
+        self.sh(root, "init", "-q", "-b", "main", str(upstream))
+        (upstream / "mod.py").write_text("line1\nline2\nline3\nline4\n", newline="\n")
+        (upstream / "removed.txt").write_text("bye1\nbye2\n", newline="\n")
+        (upstream / "old_name.txt").write_text("same1\nsame2\nsame3\nsame4\n", newline="\n")
+        self.sh(upstream, "add", ".")
+        self.sh(upstream, "commit", "-q", "-m", "base")
+        self.sh(root, "clone", "-q", "--bare", str(upstream), str(root / "origin.git"))
+        self.sh(root, "clone", "-q", str(root / "origin.git"), str(main_repo))
+
+        wt = main_repo / ".worktrees" / "001-x"
+        self.sh(main_repo, "worktree", "add", "-q", "-b", "factory/001-x", str(wt), "origin/main")
+
+        # Added, modified (with no trailing newline), deleted, and renamed files.
+        (wt / "added.py").write_text("def hi():\n    return 1\n", newline="\n")
+        (wt / "mod.py").write_text("line1\nline2_changed\nline3\nline4_no_nl", newline="\n")
+        (wt / "removed.txt").unlink()
+        (wt / "old_name.txt").rename(wt / "new_name.txt")
+        self.sh(wt, "add", "-A")
+        self.sh(wt, "commit", "-q", "-m", "job changes")
+        head_sha = self.sh(wt, "rev-parse", "HEAD").stdout.strip()
+
+        j = self.make_job(stage="needs-human", pr=7, worktree=str(wt))
+        (job.job_dir(j["id"]) / "pr.md").write_text(
+            "## Background\n\nContext.\n\n"
+            "## Where to look\n\n"
+            "- `mod.py:2-4` Updates line2 and line4.\n"
+            "- malformed line without backticks\n"
+            "- `added.py:5-2` Reversed range should be skipped.\n"
+            "- `added.py:1-2` Adds hi helper.\n",
+            newline="\n",
+        )
+
+        code, out, err = self.run_cmd(["diff", "001-x", "--json"])
+        self.assertEqual(code, 0, err)
+        # Read-only via peek(): must not acquire a .lock file.
+        self.assertFalse((job.job_dir("001-x") / ".lock").exists())
+
+        data = json.loads(out)
+        self.assertEqual(data["job_id"], "001-x")
+        self.assertEqual(data["source"], "worktree")
+        self.assertEqual(data["head_sha"], head_sha)
+        self.assertEqual(data["base_branch"], "main")
+        self.assertFalse(data["truncated"])
+        self.assertEqual(data["total_additions"], 4)
+        self.assertEqual(data["total_deletions"], 4)
+
+        by_path = {f["path"]: f for f in data["files"]}
+        self.assertEqual(set(by_path), {"added.py", "mod.py", "removed.txt", "new_name.txt"})
+
+        self.assertEqual(by_path["added.py"]["status"], "added")
+        self.assertIsNone(by_path["added.py"]["old_path"])
+        self.assertEqual((by_path["added.py"]["additions"], by_path["added.py"]["deletions"]), (2, 0))
+        self.assertFalse(by_path["added.py"]["binary"])
+
+        self.assertEqual(by_path["removed.txt"]["status"], "deleted")
+        self.assertEqual((by_path["removed.txt"]["additions"], by_path["removed.txt"]["deletions"]), (0, 2))
+
+        self.assertEqual(by_path["new_name.txt"]["status"], "renamed")
+        self.assertEqual(by_path["new_name.txt"]["old_path"], "old_name.txt")
+        self.assertEqual((by_path["new_name.txt"]["additions"], by_path["new_name.txt"]["deletions"]), (0, 0))
+
+        mod = by_path["mod.py"]
+        self.assertEqual(mod["status"], "modified")
+        self.assertEqual((mod["additions"], mod["deletions"]), (2, 2))
+        self.assertEqual(len(mod["hunks"]), 1)
+        hunk = mod["hunks"][0]
+        self.assertEqual((hunk["old_start"], hunk["old_count"], hunk["new_start"], hunk["new_count"]), (1, 4, 1, 4))
+        self.assertEqual(hunk["lines"], [
+            {"type": "ctx", "old_no": 1, "new_no": 1, "text": "line1"},
+            {"type": "del", "old_no": 2, "new_no": None, "text": "line2"},
+            {"type": "add", "old_no": None, "new_no": 2, "text": "line2_changed"},
+            {"type": "ctx", "old_no": 3, "new_no": 3, "text": "line3"},
+            {"type": "del", "old_no": 4, "new_no": None, "text": "line4"},
+            {"type": "add", "old_no": None, "new_no": 4, "text": "line4_no_nl"},
+        ])
+
+        self.assertEqual(data["where_to_look"], [
+            {"path": "mod.py", "start": 2, "end": 4, "what": "Updates line2 and line4."},
+            {"path": "added.py", "start": 1, "end": 2, "what": "Adds hi helper."},
+        ])
+
+    def test_diff_falls_back_to_github_and_gitea_pr_diff_when_worktree_missing(self):
+        sample_diff = (
+            "diff --git a/src/app.py b/src/app.py\n"
+            "index 1111111..2222222 100644\n"
+            "--- a/src/app.py\n"
+            "+++ b/src/app.py\n"
+            "@@ -10,3 +10,4 @@ def main():\n"
+            " x = 1\n"
+            "-y = 2\n"
+            "+y = 3\n"
+            "+z = 4\n"
+            " return x\n"
+        )
+
+        with self.subTest("github fallback"):
+            self.make_job(id="001-x", issue=5, stage="needs-human", pr=7, worktree=str(job.JOBS / "gone-wt"))
+            gh_calls = []
+
+            def fake_gh(*args):
+                gh_calls.append(list(args))
+                if args == ("api", "repos/o/r/pulls/7"):
+                    return json.dumps({"number": 7, "head": {"sha": self.SHA}})
+                if args == ("api", "repos/o/r/pulls/7", "-H", "Accept: application/vnd.github.v3.diff"):
+                    return sample_diff
+                raise AssertionError(f"unexpected gh call: {args}")
+
+            replace(self, gh=fake_gh)
+            code, out, err = self.run_cmd(["diff", "001-x", "--json"])
+            self.assertEqual(code, 0, err)
+            data = json.loads(out)
+            self.assertEqual(data["source"], "pr")
+            self.assertEqual(data["head_sha"], self.SHA)
+            self.assertEqual(data["total_additions"], 2)
+            self.assertEqual(data["total_deletions"], 1)
+            self.assertEqual(data["files"][0]["path"], "src/app.py")
+            self.assertEqual(data["files"][0]["hunks"][0]["lines"][1],
+                             {"type": "del", "old_no": 11, "new_no": None, "text": "y = 2"})
+            self.assertEqual(data["files"][0]["hunks"][0]["lines"][3],
+                             {"type": "add", "old_no": None, "new_no": 12, "text": "z = 4"})
+            self.assertIn(["api", "repos/o/r/pulls/7", "-H", "Accept: application/vnd.github.v3.diff"], gh_calls)
+
+        with self.subTest("gitea fallback"):
+            self.make_job(id="002-y", issue=6, stage="needs-human", pr=8, worktree=str(job.JOBS / "gone-wt-2"))
+            replace(self, GITEA=True, FORGE={"type": "gitea", "url": "https://gitea.example"})
+            os.environ[job.gitea.TOKEN_ENV] = "secret"
+            raw_calls = []
+
+            def fake_raw(url, path, accept="text/plain"):
+                raw_calls.append((url, path, accept))
+                return sample_diff
+
+            def fake_request(url, method, path, body=None):
+                if method == "GET" and path == "repos/o/r/pulls/8":
+                    return {"number": 8, "head": {"sha": self.GITEA_SHA}}
+                raise AssertionError(f"unexpected gitea request: {method} {path}")
+
+            with mock.patch.object(job.gitea, "request", side_effect=fake_request), \
+                    mock.patch.object(job.gitea, "raw", side_effect=fake_raw):
+                code, out, err = self.run_cmd(["diff", "002-y", "--json"])
+            self.assertEqual(code, 0, err)
+            data = json.loads(out)
+            self.assertEqual(data["source"], "pr")
+            self.assertEqual(data["head_sha"], self.GITEA_SHA)
+            self.assertEqual(data["files"][0]["path"], "src/app.py")
+            self.assertEqual(raw_calls, [("https://gitea.example", "repos/o/r/pulls/8.diff", "text/plain")])
+
+    def test_diff_handles_binary_files_and_truncates_over_1mib(self):
+        binary_diff = (
+            "diff --git a/assets/logo.png b/assets/logo.png\n"
+            "new file mode 100644\n"
+            "index 0000000..1234567\n"
+            "Binary files /dev/null and b/assets/logo.png differ\n"
+            "diff --git a/assets/icon.bin b/assets/icon.bin\n"
+            "index 1111111..2222222 100644\n"
+            "GIT binary patch\n"
+            "literal 4\n"
+            "LcmZQzU|<0R002M$\n\n"
+        )
+        # Build a > 1 MiB text file diff followed by another file header.
+        big_line = "+" + ("x" * 1024) + "\n"
+        num_lines = 1100  # ~1.1 MiB
+        huge_diff = (
+            binary_diff
+            + "diff --git a/big.txt b/big.txt\n"
+            + "new file mode 100644\n"
+            + "--- /dev/null\n"
+            + "+++ b/big.txt\n"
+            + f"@@ -0,0 +1,{num_lines} @@\n"
+            + (big_line * num_lines)
+            + "diff --git a/tail.py b/tail.py\n"
+            + "--- a/tail.py\n"
+            + "+++ b/tail.py\n"
+            + "@@ -1 +1 @@\n"
+            + "-old\n"
+            + "+new\n"
+        )
+        parsed = job.parse_unified_diff(huge_diff)
+        self.assertTrue(parsed["truncated"])
+        self.assertEqual(parsed["total_additions"], num_lines + 1)
+        self.assertEqual(parsed["total_deletions"], 1)
+
+        by_path = {f["path"]: f for f in parsed["files"]}
+        self.assertEqual(list(by_path), ["assets/logo.png", "assets/icon.bin", "big.txt", "tail.py"])
+
+        self.assertTrue(by_path["assets/logo.png"]["binary"])
+        self.assertEqual(by_path["assets/logo.png"]["status"], "added")
+        self.assertEqual(by_path["assets/logo.png"]["hunks"], [])
+
+        self.assertTrue(by_path["assets/icon.bin"]["binary"])
+        self.assertEqual(by_path["assets/icon.bin"]["status"], "modified")
+        self.assertEqual(by_path["assets/icon.bin"]["hunks"], [])
+
+        # big.txt was truncated before all 1100 lines; tail.py header and stats are still preserved.
+        big_parsed_lines = sum(len(h["lines"]) for h in by_path["big.txt"]["hunks"])
+        self.assertGreater(big_parsed_lines, 0)
+        self.assertLess(big_parsed_lines, num_lines)
+        self.assertEqual(by_path["big.txt"]["additions"], num_lines)
+        self.assertEqual(by_path["tail.py"]["hunks"], [])
+        self.assertEqual((by_path["tail.py"]["additions"], by_path["tail.py"]["deletions"]), (1, 1))
+
+    def test_diff_returns_source_none_when_no_worktree_and_no_pr(self):
+        self.make_job(stage="intake", pr=None, worktree=str(job.JOBS / "no-such-wt"))
+        code, out, err = self.run_cmd(["diff", "001-x", "--json"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {
+            "job_id": "001-x",
+            "source": "none",
+            "head_sha": None,
+            "base_branch": "main",
+            "truncated": False,
+            "total_additions": 0,
+            "total_deletions": 0,
+            "files": [],
+            "where_to_look": [],
+        })
+        # Also resolves by issue number and supports human-readable output without --json.
+        code2, out2, err2 = self.run_cmd(["diff", "5"])
+        self.assertEqual(code2, 0, err2)
+        self.assertIn("no diff", out2)
+
+    def test_parse_unified_diff_handles_spaces_and_dashes_in_hunks(self):
+        diff = (
+            "diff --git a/docs/my file.md b/docs/my file.md\n"
+            "index 111..222 100644\n"
+            "--- a/docs/my file.md\t\n"
+            "+++ b/docs/my file.md\t\n"
+            "@@ -1,3 +1,3 @@\n"
+            " title\n"
+            "----\n"
+            "++++\n"
+            " end\n"
+        )
+        parsed = job.parse_unified_diff(diff)
+        self.assertFalse(parsed["truncated"])
+        self.assertEqual(len(parsed["files"]), 1)
+        f = parsed["files"][0]
+        self.assertEqual(f["path"], "docs/my file.md")
+        self.assertEqual((f["additions"], f["deletions"]), (1, 1))
+        self.assertEqual(f["hunks"][0]["lines"], [
+            {"type": "ctx", "old_no": 1, "new_no": 1, "text": "title"},
+            {"type": "del", "old_no": 2, "new_no": None, "text": "---"},
+            {"type": "add", "old_no": None, "new_no": 2, "text": "+++"},
+            {"type": "ctx", "old_no": 3, "new_no": 3, "text": "end"},
+        ])
+
+
 if __name__ == "__main__":
     unittest.main()

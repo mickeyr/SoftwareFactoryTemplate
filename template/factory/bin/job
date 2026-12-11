@@ -40,6 +40,8 @@ Usage:
   job reject <job>               needs-info or needs-human → rejected, with your reason (stdin) as rejection.md
   job pr <job>                   the job's pull request as `<number> <url>`; opens it as a draft
                                  from the job branch when the branch has none
+  job diff <job> [--json]        structured diff for the job from its local worktree (or forge PR
+                                 fallback), plus `pr.md` `## Where to look` line anchors
   job issue <title>              new `factory` issue with your text (stdin) as its body; prints its number
   job issues --other [--json]    open non-PR issues without the queue label, newest first (up to 200)
   job enqueue <issue> [--json]   add the queue label to an open non-PR issue (idempotent)
@@ -2825,6 +2827,330 @@ def cmd_pr(job):
     print(f"{job['pr']} {job['pr_url']}")
 
 
+HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
+_C_ESCAPES = {"a": b"\a", "b": b"\b", "f": b"\f", "n": b"\n", "r": b"\r", "t": b"\t", "v": b"\v", "\\": b"\\", '"': b'"'}
+
+
+def _unquote_diff_path(token):
+    """Unquote a git C-quoted path if wrapped in double quotes."""
+    if len(token) < 2 or token[0] != '"' or token[-1] != '"':
+        return token
+    body, out, i = token[1:-1], bytearray(), 0
+    while i < len(body):
+        ch = body[i]
+        if ch == "\\" and i + 1 < len(body):
+            nxt = body[i + 1]
+            if nxt in _C_ESCAPES:
+                out += _C_ESCAPES[nxt]
+                i += 2
+            elif i + 3 < len(body) and all(c in "01234567" for c in body[i + 1:i + 4]):
+                out.append(int(body[i + 1:i + 4], 8))
+                i += 4
+            else:
+                out += nxt.encode("utf-8")
+                i += 2
+        else:
+            out += ch.encode("utf-8")
+            i += 1
+    return out.decode("utf-8", errors="replace")
+
+
+def _split_diff_git_paths(rest):
+    """Extract `(old_path, new_path)` from the portion after `diff --git `."""
+    if rest.startswith('"'):
+        # First path is C-quoted; scan to matching unescaped quote.
+        i = 1
+        while i < len(rest):
+            if rest[i] == "\\":
+                i += 2
+            elif rest[i] == '"':
+                i += 1
+                break
+            else:
+                i += 1
+        a_tok = _unquote_diff_path(rest[:i])
+        b_tok = _unquote_diff_path(rest[i:].lstrip())
+    else:
+        a_tok = b_tok = ""
+        # Prefer an exact `a/<p> b/<p>` match so paths containing spaces split cleanly.
+        idx = rest.find(" b/")
+        while idx != -1:
+            left, right = rest[:idx], rest[idx + 1:]
+            if left.startswith("a/") and right.startswith("b/") and left[2:] == right[2:]:
+                a_tok, b_tok = left, right
+                break
+            idx = rest.find(" b/", idx + 1)
+        if not a_tok:
+            if " b/" in rest:
+                a_tok, right = rest.split(" b/", 1)
+                b_tok = "b/" + right
+            elif ' "b/' in rest:
+                a_tok, right = rest.split(' "b/', 1)
+                b_tok = '"b/' + right
+            else:
+                parts = rest.split(" ", 1)
+                a_tok, b_tok = parts[0], (parts[1] if len(parts) == 2 else parts[0])
+        a_tok, b_tok = _unquote_diff_path(a_tok), _unquote_diff_path(b_tok)
+    return a_tok.removeprefix("a/"), b_tok.removeprefix("b/")
+
+
+def parse_unified_diff(text, max_bytes=1 << 20):
+    """Parse standard unified diff text into structured files and hunks.
+
+    Tracks cumulative UTF-8 bytes of stored hunk headers/lines; once adding
+    another hunk header or line would exceed `max_bytes`, sets `truncated=True`
+    and stops storing hunk lines while still scanning subsequent `diff --git`
+    headers and counting per-file additions/deletions.
+    """
+    files = []
+    truncated = False
+    total_additions = 0
+    total_deletions = 0
+    used_bytes = 0
+
+    current = None
+    current_hunk = None
+    in_hunk = False
+    header_a = ""
+    old_line = new_line = old_rem = new_rem = 0
+
+    if not text:
+        return {"files": [], "truncated": False, "total_additions": 0, "total_deletions": 0}
+
+    lines = text.replace("\r\n", "\n").split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+
+    def start_hunk(line, m):
+        nonlocal current_hunk, in_hunk, old_line, new_line, old_rem, new_rem, used_bytes, truncated
+        old_start = int(m.group(1))
+        old_count = int(m.group(2)) if m.group(2) is not None else 1
+        new_start = int(m.group(3))
+        new_count = int(m.group(4)) if m.group(4) is not None else 1
+        old_line, new_line = old_start, new_start
+        old_rem, new_rem = old_count, new_count
+        in_hunk = True
+        if truncated:
+            current_hunk = None
+            return
+        cost = len(line.encode("utf-8")) + 1
+        if used_bytes + cost > max_bytes:
+            truncated = True
+            current_hunk = None
+            return
+        used_bytes += cost
+        current_hunk = {
+            "header": line,
+            "old_start": old_start,
+            "old_count": old_count,
+            "new_start": new_start,
+            "new_count": new_count,
+            "lines": [],
+        }
+        current["hunks"].append(current_hunk)
+
+    def append_line(raw_line, kind, o_no, n_no, content):
+        nonlocal current_hunk, used_bytes, truncated
+        if truncated or current_hunk is None:
+            return
+        cost = len(raw_line.encode("utf-8")) + 1
+        if used_bytes + cost > max_bytes:
+            truncated = True
+            if not current_hunk["lines"]:
+                current["hunks"].pop()
+            current_hunk = None
+            return
+        used_bytes += cost
+        current_hunk["lines"].append({"type": kind, "old_no": o_no, "new_no": n_no, "text": content})
+
+    for line in lines:
+        if line.startswith("diff --git "):
+            a_path, b_path = _split_diff_git_paths(line[len("diff --git "):])
+            header_a = a_path
+            current = {
+                "path": b_path or a_path,
+                "old_path": None,
+                "status": "modified",
+                "additions": 0,
+                "deletions": 0,
+                "binary": False,
+                "hunks": [],
+            }
+            files.append(current)
+            current_hunk = None
+            in_hunk = False
+            old_line = new_line = old_rem = new_rem = 0
+            continue
+
+        if current is None:
+            continue
+
+        if not in_hunk:
+            if not current["binary"]:
+                m = HUNK_HEADER.match(line)
+                if m:
+                    start_hunk(line, m)
+                    continue
+            if current["binary"]:
+                continue
+            if line.startswith("new file mode "):
+                current["status"] = "added"
+                current["old_path"] = None
+            elif line.startswith("deleted file mode "):
+                current["status"] = "deleted"
+                current["path"] = header_a or current["path"]
+                current["old_path"] = None
+            elif line.startswith("rename from "):
+                current["status"] = "renamed"
+                current["old_path"] = _unquote_diff_path(line[len("rename from "):])
+            elif line.startswith("rename to "):
+                current["status"] = "renamed"
+                current["path"] = _unquote_diff_path(line[len("rename to "):])
+            elif line == "--- /dev/null":
+                if current["status"] == "modified":
+                    current["status"] = "added"
+            elif line == "+++ /dev/null":
+                if current["status"] == "modified":
+                    current["status"] = "deleted"
+                current["path"] = header_a or current["path"]
+            elif line.startswith("--- "):
+                raw = _unquote_diff_path(line[4:].rstrip("\t"))
+                if raw.startswith("a/"):
+                    header_a = raw[2:]
+            elif line.startswith("+++ "):
+                raw = _unquote_diff_path(line[4:].rstrip("\t"))
+                if raw.startswith("b/") and current["status"] != "deleted":
+                    current["path"] = raw[2:]
+            elif (line.startswith("Binary files ") and line.endswith(" differ")) or line == "GIT binary patch":
+                current["binary"] = True
+            continue
+
+        m = HUNK_HEADER.match(line)
+        if m:
+            start_hunk(line, m)
+        elif line.startswith("\\"):
+            # `\ No newline at end of file` does not advance line numbers.
+            continue
+        elif line.startswith("+"):
+            current["additions"] += 1
+            total_additions += 1
+            ln = new_line
+            new_line += 1
+            new_rem = max(0, new_rem - 1)
+            append_line(line, "add", None, ln, line[1:])
+        elif line.startswith("-"):
+            current["deletions"] += 1
+            total_deletions += 1
+            ln = old_line
+            old_line += 1
+            old_rem = max(0, old_rem - 1)
+            append_line(line, "del", ln, None, line[1:])
+        elif line.startswith(" ") or (line == "" and old_rem > 0 and new_rem > 0):
+            o_ln, n_ln = old_line, new_line
+            old_line += 1
+            new_line += 1
+            old_rem = max(0, old_rem - 1)
+            new_rem = max(0, new_rem - 1)
+            append_line(line, "ctx", o_ln, n_ln, line[1:] if line else "")
+
+    return {
+        "files": files,
+        "truncated": truncated,
+        "total_additions": total_additions,
+        "total_deletions": total_deletions,
+    }
+
+
+def parse_where_to_look(job_id):
+    """Parse `pr.md` `## Where to look` entries, silently skipping missing or malformed lines."""
+    path = job_dir(job_id) / "pr.md"
+    if not path.is_file():
+        return []
+    try:
+        body = section(path, "Where to look")
+    except (OSError, UnicodeDecodeError):
+        return []
+    if not body:
+        return []
+    entries_out = []
+    for line in body.splitlines():
+        m = WHERE_ENTRY.fullmatch(line.rstrip())
+        if not m:
+            continue
+        file_path, start_s, end_s, what = m.groups()
+        start_no, end_no = int(start_s), int(end_s)
+        if not (0 < start_no <= end_no):
+            continue
+        entries_out.append({"path": file_path, "start": start_no, "end": end_no, "what": what})
+    return entries_out
+
+
+def _run_git_bytes(wt, *args):
+    return subprocess.run(["git", "-C", str(wt), *args], capture_output=True)
+
+
+def cmd_diff(arg, as_json=True):
+    """Read-only structured diff for `<job>` from local worktree or forge PR fallback."""
+    j = peek(arg)
+    source = None
+    head_sha = None
+    diff_text = ""
+
+    wt = j.get("worktree")
+    if wt and Path(wt).is_dir():
+        base_ok = _run_git_bytes(wt, "rev-parse", "--verify", f"origin/{BASE}")
+        head_res = _run_git_bytes(wt, "rev-parse", "HEAD") if base_ok.returncode == 0 else None
+        if head_res is not None and head_res.returncode == 0:
+            diff_res = _run_git_bytes(wt, "-c", "core.quotePath=false", "diff", "--no-color", "-U3",
+                                      f"origin/{BASE}...HEAD")
+            if diff_res.returncode == 0:
+                source = "worktree"
+                head_sha = head_res.stdout.decode("utf-8", errors="replace").strip() or None
+                diff_text = diff_res.stdout.decode("utf-8", errors="replace")
+
+    if source is None and j.get("pr"):
+        pr = api_json(f"pulls/{j['pr']}")
+        head_sha = ((pr.get("head") or {}).get("sha") or "").strip() or None
+        if GITEA:
+            require(FORGE.get("url"), 'factory/config.json has `forge.type` "gitea" but no `forge.url`; set it to the '
+                                      "address people open in a browser, such as https://git.example.com")
+            try:
+                diff_text = gitea.raw(FORGE["url"], f"repos/{repo()}/pulls/{j['pr']}.diff")
+            except gitea.Error as e:
+                raise Refused(str(e))
+        else:
+            diff_text = gh("api", f"repos/{repo()}/pulls/{j['pr']}", "-H", "Accept: application/vnd.github.v3.diff")
+        source = "pr"
+
+    if source is None:
+        source = "none"
+        parsed = {"files": [], "truncated": False, "total_additions": 0, "total_deletions": 0}
+    else:
+        parsed = parse_unified_diff(diff_text)
+
+    payload = {
+        "job_id": j["id"],
+        "source": source,
+        "head_sha": head_sha,
+        "base_branch": BASE,
+        "truncated": parsed["truncated"],
+        "total_additions": parsed["total_additions"],
+        "total_deletions": parsed["total_deletions"],
+        "files": parsed["files"],
+        "where_to_look": parse_where_to_look(j["id"]),
+    }
+    if as_json:
+        print(json.dumps(payload))
+    elif source == "none":
+        print(f"{j['id']}: no diff (no worktree or PR)")
+    else:
+        print(f"{j['id']}: {source} {head_sha or '-'} (+{payload['total_additions']} -{payload['total_deletions']})")
+        for f in payload["files"]:
+            label_path = f"{f['old_path']} -> {f['path']}" if f["old_path"] else f["path"]
+            print(f"  {f['status']}\t{label_path}\t+{f['additions']}\t-{f['deletions']}")
+    return payload
+
+
 def main(argv):
     if not argv or argv[0] in {"-h", "--help"}:
         print(__doc__.strip())
@@ -2863,6 +3189,13 @@ def main(argv):
             cmd_reject(resolve(args[0]), sys.stdin.read())
         elif cmd == "pr" and len(args) == 1:
             cmd_pr(resolve(args[0]))
+        elif cmd == "diff" and len(args) == 1 and not args[0].startswith("-"):
+            cmd_diff(args[0], as_json=False)
+        elif cmd == "diff" and len(args) == 2 and "--json" in args:
+            target = next((a for a in args if a != "--json"), "")
+            if not target or target.startswith("-"):
+                die(f"bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}")
+            cmd_diff(target, as_json=True)
         elif cmd == "issue" and len(args) == 1:
             print(create_issue(args[0], sys.stdin.read())["number"])
         elif cmd == "issues" and args in (["--other", "--json"], ["--json", "--other"]):

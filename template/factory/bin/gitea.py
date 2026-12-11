@@ -42,26 +42,39 @@ def parse(args):
     return method or ("POST" if fields else "GET"), fields
 
 
-def request(url, method, path, body=None):
-    """One call. Returns the parsed JSON, or None for an empty answer."""
+def _urlopen(url, method, path, headers, data=None):
+    """One authenticated HTTP call against `<url>/api/v1/<path>`; returns raw response bytes."""
     token = os.environ.get(TOKEN_ENV, "")
     if not token:
         raise Error(f"gitea: set {TOKEN_ENV} to an access token for {url} that can read and write "
                     "this repository's issues and pull requests")
     req = urllib.request.Request(
-        f"{url.rstrip('/')}/api/v1/{path}", method=method,
-        data=None if body is None else json.dumps(body).encode(),
-        headers={"Authorization": f"token {token}", "Accept": "application/json", "Content-Type": "application/json"})
+        f"{url.rstrip('/')}/api/v1/{path}", method=method, data=data,
+        headers={"Authorization": f"token {token}", **headers})
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as res:
-            text = res.read().decode()
+            return res.read()
     except urllib.error.HTTPError as e:
         with e:
             detail = e.read().decode(errors="replace").strip()
         raise Error(f"gitea: {method} {path}: HTTP {e.code} {e.reason}: {detail[:500]}") from None
     except (urllib.error.URLError, TimeoutError) as e:
         raise Error(f"gitea: {method} {path}: can't reach {url}: {e}") from None
+
+
+def request(url, method, path, body=None):
+    """One call. Returns the parsed JSON, or None for an empty answer."""
+    text = _urlopen(
+        url, method, path,
+        {"Accept": "application/json", "Content-Type": "application/json"},
+        data=None if body is None else json.dumps(body).encode(),
+    ).decode()
     return json.loads(text) if text.strip() else None
+
+
+def raw(url, path, accept="text/plain"):
+    """One authenticated GET call returning raw decoded UTF-8 text."""
+    return _urlopen(url, "GET", path, {"Accept": accept}).decode("utf-8", errors="replace")
 
 
 def pages(url, path):
