@@ -257,7 +257,11 @@ function rerenderIfMounted(jobId) {
   renderDiffInternal(mount.container, mount.job, mount.state, mount.announce, { skipFetch: true });
 }
 
-async function loadDiff(job, versionKey, { force = false, fetcher = fetchJobDiff } = {}) {
+async function loadDiff(
+  job,
+  versionKey,
+  { force = false, notifyLoading = true, fetcher = fetchJobDiff } = {}
+) {
   const jobId = job.id;
   const existing = diffCache.get(jobId);
   if (!force && existing && existing.versionKey === versionKey) {
@@ -275,7 +279,9 @@ async function loadDiff(job, versionKey, { force = false, fetcher = fetchJobDiff
     reqSeq,
   };
   diffCache.set(jobId, entry);
-  rerenderIfMounted(jobId);
+  if (notifyLoading) {
+    rerenderIfMounted(jobId);
+  }
 
   try {
     const data = await fetcher(jobId);
@@ -620,7 +626,7 @@ function renderDiffInternal(container, job, state, announce, { skipFetch = false
   const vKey = diffVersionKey(job);
   let entry = diffCache.get(job.id);
   if (!skipFetch && (!entry || entry.versionKey !== vKey)) {
-    loadDiff(job, vKey, { force: false });
+    loadDiff(job, vKey, { force: false, notifyLoading: false });
     entry = diffCache.get(job.id);
   } else if (entry?.status === 'loaded' && entry.data) {
     syncReviewedSha(job.id, entry.data);

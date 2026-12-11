@@ -1619,9 +1619,8 @@ export function renderInspector(container, state, handlers) {
     );
 
     let body = existingBody;
-    if (reuseDiffBody) {
-      diffRenderer(existingDiffPane, diffCtx);
-    } else {
+    let targetDiffPane = reuseDiffBody ? existingDiffPane : null;
+    if (!reuseDiffBody) {
       body = document.createElement('div');
       body.className = 'inspector-body';
 
@@ -1632,8 +1631,8 @@ export function renderInspector(container, state, handlers) {
         diffPane.dataset.jobId = activeJob.id;
         diffPane.setAttribute('role', 'tabpanel');
         diffPane.setAttribute('aria-labelledby', 'inspector-tab-diff');
-        diffRenderer(diffPane, diffCtx);
         body.appendChild(diffPane);
+        targetDiffPane = diffPane;
       } else if (curTab === 'notes') {
         body.appendChild(buildNotesPane(activeJob, curState, handlers));
       } else {
@@ -1665,6 +1664,10 @@ export function renderInspector(container, state, handlers) {
       actionBar.hidden = true;
       syncActionBar(actionBar, actionCtx);
       container.replaceChildren(newHeader, body, actionBar);
+    }
+
+    if (targetDiffPane && diffRenderer) {
+      diffRenderer(targetDiffPane, diffCtx);
     }
 
     if (shouldFocusClose) {
