@@ -14,7 +14,8 @@ import {
   updateBoardItem,
 } from './api.js';
 import { renderBacklogView } from './backlog.js';
-import { renderInspector } from './inspector.js';
+import { renderDiffPanel } from './diff.js';
+import { registerDiffRenderer, renderInspector } from './inspector.js';
 import { summarizeSection } from './markdown.js';
 import {
   KNOWN_STAGES,
@@ -511,6 +512,7 @@ async function bootstrap() {
   initColorSchemeSync();
   bindGlobalEvents();
   routeRenderers.set('backlog', renderBacklogView);
+  registerDiffRenderer(renderDiffPanel);
   store.subscribe((state) => renderAll(state));
   renderAll(store.getState());
 

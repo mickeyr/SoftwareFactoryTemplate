@@ -229,6 +229,15 @@ export async function enqueueIssue(issue, options = {}) {
   return postApi(`/api/issues/${num}/enqueue`, {}, options);
 }
 
+export async function fetchJobDiff(jobId) {
+  if (!JOB_ID_RE.test(jobId)) {
+    const err = new Error('Invalid job id');
+    err.status = 400;
+    throw err;
+  }
+  return getApi(`/api/jobs/${encodeURIComponent(jobId)}/diff`);
+}
+
 export function countIntakeFiles(files) {
   if (!Array.isArray(files)) return 0;
   return files.filter((f) => typeof f === 'string' && INTAKE_FILE_RE.test(f)).length;
