@@ -197,6 +197,124 @@ function matchesSearch(job, query, state = null) {
   return haystack.includes(q);
 }
 
+// ---- Render Cache & Focus / Scroll Helpers -------------------------------
+
+const escalationState = new WeakMap();
+const pipelineShellState = new WeakMap();
+const historyShellState = new WeakMap();
+
+function liveStatus(state) {
+  if (!state?.live) return null;
+  return {
+    branch: state.live.branch || '',
+    ok: Boolean(state.live.ok),
+    loading: Boolean(state.live.loading),
+    error: state.live.error || '',
+  };
+}
+
+function isDescendant(root, node) {
+  if (!root || !node) return false;
+  if (typeof root.contains === 'function') return root.contains(node);
+  let cur = node;
+  while (cur) {
+    if (cur === root) return true;
+    cur = cur.parentNode || null;
+  }
+  return false;
+}
+
+function findFocusedDataset(root, key) {
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  if (!active || !isDescendant(root, active)) return null;
+  let cur = active;
+  while (cur && cur !== root) {
+    if (cur.dataset && cur.dataset[key]) return cur.dataset[key];
+    cur = cur.parentNode || null;
+  }
+  return null;
+}
+
+function restoreFocusedDataset(root, selector, key, value) {
+  if (!value || !root.querySelectorAll) return;
+  for (const el of root.querySelectorAll(selector)) {
+    if (el.dataset && el.dataset[key] === value && typeof el.focus === 'function') {
+      el.focus({ preventScroll: true });
+      return;
+    }
+  }
+}
+
+function replacePreservingScrollAndFocus(resultsEl, nextContent) {
+  const prevWrapper = resultsEl.querySelector?.('.table-wrapper') || null;
+  const prevScrollLeft = prevWrapper ? Number(prevWrapper.scrollLeft) || 0 : 0;
+  const wasWrapperFocused = Boolean(
+    prevWrapper && typeof document !== 'undefined' && document.activeElement === prevWrapper
+  );
+  const focusedJobId = findFocusedDataset(resultsEl, 'jobId');
+
+  resultsEl.replaceChildren(nextContent);
+
+  const nextWrapper = resultsEl.querySelector?.('.table-wrapper') || null;
+  if (nextWrapper && prevScrollLeft > 0) {
+    nextWrapper.scrollLeft = prevScrollLeft;
+  }
+  if (focusedJobId) {
+    restoreFocusedDataset(resultsEl, '[data-job-id]', 'jobId', focusedJobId);
+  } else if (wasWrapperFocused && nextWrapper && typeof nextWrapper.focus === 'function') {
+    nextWrapper.focus({ preventScroll: true });
+  }
+}
+
+function serializeJobForActive(job, state) {
+  return {
+    id: job.id,
+    title: job.title || '',
+    stage: job.stage || '',
+    branch: job.branch || '',
+    updating: job.updating ?? null,
+    round: job.round ?? null,
+    round_limit: job.round_limit ?? null,
+    escalated_from: job.escalated_from || '',
+    gate: job.gate || null,
+    reviews: job.reviews || null,
+    risk: jobRisk(job),
+    person_decides: Boolean(job.person_decides),
+    agents: job.agents || null,
+    issue: job.issue ?? null,
+    issue_url: job.issue_url || '',
+    pr: job.pr ?? null,
+    pr_url: job.pr_url || '',
+    cost_usd: job.cost_usd ?? null,
+    cost_known: job.cost_known ?? null,
+    started: job.started || '',
+    ended: job.ended || '',
+    answered: isJobAnswered(job, state),
+    enrichment: findBacklogEnrichment(state, job),
+    roundVerdicts: state.roundVerdicts?.[job.id] || null,
+  };
+}
+
+function serializeJobForHistory(job) {
+  return {
+    id: job.id,
+    title: job.title || '',
+    stage: job.stage || '',
+    slices: Array.isArray(job.slices) ? job.slices : null,
+    branch: job.branch || '',
+    risk: jobRisk(job),
+    round: job.round ?? null,
+    issue: job.issue ?? null,
+    issue_url: job.issue_url || '',
+    pr: job.pr ?? null,
+    pr_url: job.pr_url || '',
+    cost_usd: job.cost_usd ?? null,
+    cost_known: job.cost_known ?? null,
+    started: job.started || '',
+    ended: job.ended || '',
+  };
+}
+
 // ---- Escalation Band ------------------------------------------------------
 
 export function renderEscalationBand(container, state, onOpenJob) {
@@ -207,12 +325,39 @@ export function renderEscalationBand(container, state, onOpenJob) {
       return String(b.started || '').localeCompare(String(a.started || ''));
     });
 
+  const prev = escalationState.get(container);
   if (waiting.length === 0) {
+    if (prev?.sig === 'empty' && container.hidden && container.childNodes.length === 0) {
+      return;
+    }
     container.hidden = true;
     container.replaceChildren();
+    escalationState.set(container, { sig: 'empty' });
     return;
   }
 
+  const sig = JSON.stringify({
+    writable: Boolean(state.capabilities?.writable),
+    live: liveStatus(state),
+    answeredVersion: state.answeredVersion || 0,
+    waiting: waiting.map((job) => ({
+      id: job.id,
+      stage: job.stage,
+      issue: job.issue ?? null,
+      pr: job.pr ?? null,
+      person_decides: Boolean(job.person_decides),
+      title: job.title || '',
+      escalated_from: job.escalated_from || '',
+      started: job.started || '',
+      summary: state.escalationSummaries?.[job.id] || '',
+    })),
+  });
+
+  if (prev?.sig === sig && !container.hidden && container.childNodes.length > 0) {
+    return;
+  }
+
+  const focusedJobId = findFocusedDataset(container, 'jobId');
   container.hidden = false;
   const frag = document.createDocumentFragment();
 
@@ -254,6 +399,7 @@ export function renderEscalationBand(container, state, onOpenJob) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `esc-chip ${job.stage === 'needs-human' ? 'is-human' : 'is-info'}`;
+    btn.dataset.jobId = job.id;
     btn.addEventListener('click', () => onOpenJob(job.id, 'overview'));
 
     const top = document.createElement('div');
@@ -302,6 +448,8 @@ export function renderEscalationBand(container, state, onOpenJob) {
   inner.appendChild(chips);
   frag.appendChild(inner);
   container.replaceChildren(frag);
+  restoreFocusedDataset(container, '[data-job-id]', 'jobId', focusedJobId);
+  escalationState.set(container, { sig });
 }
 
 // ---- Active Pipeline View -------------------------------------------------
@@ -411,6 +559,7 @@ function buildActiveTable(jobs, state, onOpenJob) {
     const titleBtn = document.createElement('button');
     titleBtn.type = 'button';
     titleBtn.className = 'job-open-btn';
+    titleBtn.dataset.jobId = job.id;
     titleBtn.textContent = job.title || job.id;
     titleBtn.addEventListener('click', () => onOpenJob(job.id, 'overview'));
     jobCell.appendChild(titleBtn);
@@ -568,6 +717,7 @@ function buildBoardCard(job, state, onOpenJob) {
   const titleBtn = document.createElement('button');
   titleBtn.type = 'button';
   titleBtn.className = 'job-open-btn';
+  titleBtn.dataset.jobId = job.id;
   titleBtn.textContent = job.title || job.id;
   titleBtn.addEventListener('click', () => onOpenJob(job.id, 'overview'));
   card.appendChild(titleBtn);
@@ -853,6 +1003,11 @@ function ensurePipelineShell(container, handlers) {
 
 export function renderPipelineView(container, state, handlers) {
   const shell = ensurePipelineShell(container, handlers);
+  let cache = pipelineShellState.get(shell);
+  if (!cache) {
+    cache = { funnelSig: '', metaSig: '', resultsSig: '' };
+    pipelineShellState.set(shell, cache);
+  }
 
   const activeJobs = sortActiveJobs(
     (state.jobs || []).filter((j) => KNOWN_STAGES.has(j.stage) && !TERMINAL_STAGES.has(j.stage)),
@@ -863,12 +1018,18 @@ export function renderPipelineView(container, state, handlers) {
   const answeredCount = activeJobs.filter((j) => isJobAnswered(j, state)).length;
 
   const sub = shell.querySelector('[data-slot="subtitle"]');
-  sub.textContent =
+  const nextSub =
     `${activeJobs.length} active · ${runningCount} running · ${waitingCount} waiting for input` +
     (answeredCount > 0 ? ` · ${answeredCount} answered` : '');
+  if (sub.textContent !== nextSub) {
+    sub.textContent = nextSub;
+  }
 
   for (const btn of shell.querySelectorAll('.segmented button')) {
-    btn.setAttribute('aria-pressed', String(btn.dataset.mode === state.viewMode));
+    const pressed = String(btn.dataset.mode === state.viewMode);
+    if (btn.getAttribute('aria-pressed') !== pressed) {
+      btn.setAttribute('aria-pressed', pressed);
+    }
   }
 
   // Sync filter inputs only when unfocused or out of sync
@@ -883,35 +1044,51 @@ export function renderPipelineView(container, state, handlers) {
 
   // Render 6-segment funnel
   const funnel = shell.querySelector('[data-slot="funnel"]');
-  const funnelFrag = document.createDocumentFragment();
-  for (const seg of FUNNEL_SEGMENTS) {
+  const segmentStats = FUNNEL_SEGMENTS.map((seg) => {
     const matching = activeJobs.filter((j) => seg.stages.includes(j.stage));
     const count = matching.length;
     const urgentCount =
       seg.tone === 'escalation' ? matching.filter((j) => isUrgentWaiting(j, state)).length : count;
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'funnel-seg';
-    if (seg.tone === 'escalation' && urgentCount > 0) btn.classList.add('is-escalation');
-    if (urgentCount > 0) btn.classList.add('has-items');
-    else if (count === 0) btn.classList.add('is-zero');
-    const selected = state.filters.stage === seg.id;
-    btn.setAttribute('aria-pressed', String(selected));
-    btn.addEventListener('click', () => {
-      handlers.onFilterChange({ stage: selected ? 'all' : seg.id });
-    });
+    return { seg, count, urgentCount };
+  });
+  const funnelSig = JSON.stringify({
+    stage: state.filters?.stage || 'all',
+    writable: Boolean(state.capabilities?.writable),
+    live: liveStatus(state),
+    segments: segmentStats.map(({ seg, count, urgentCount }) => [seg.id, count, urgentCount]),
+  });
 
-    const lbl = document.createElement('span');
-    lbl.className = 'funnel-label';
-    lbl.textContent = seg.label;
-    const cnt = document.createElement('span');
-    cnt.className = 'funnel-count';
-    cnt.textContent = String(count);
-    btn.appendChild(lbl);
-    btn.appendChild(cnt);
-    funnelFrag.appendChild(btn);
+  if (funnelSig !== cache.funnelSig || funnel.childNodes.length === 0) {
+    const focusedStage = findFocusedDataset(funnel, 'stage');
+    const funnelFrag = document.createDocumentFragment();
+    for (const { seg, count, urgentCount } of segmentStats) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'funnel-seg';
+      btn.dataset.stage = seg.id;
+      if (seg.tone === 'escalation' && urgentCount > 0) btn.classList.add('is-escalation');
+      if (urgentCount > 0) btn.classList.add('has-items');
+      else if (count === 0) btn.classList.add('is-zero');
+      const selected = state.filters.stage === seg.id;
+      btn.setAttribute('aria-pressed', String(selected));
+      btn.addEventListener('click', () => {
+        handlers.onFilterChange({ stage: selected ? 'all' : seg.id });
+      });
+
+      const lbl = document.createElement('span');
+      lbl.className = 'funnel-label';
+      lbl.textContent = seg.label;
+      const cnt = document.createElement('span');
+      cnt.className = 'funnel-count';
+      cnt.textContent = String(count);
+      btn.appendChild(lbl);
+      btn.appendChild(cnt);
+      funnelFrag.appendChild(btn);
+    }
+    funnel.replaceChildren(funnelFrag);
+    restoreFocusedDataset(funnel, '[data-stage]', 'stage', focusedStage);
+    cache.funnelSig = funnelSig;
   }
-  funnel.replaceChildren(funnelFrag);
 
   // Apply filters
   const activeSeg = FUNNEL_SEGMENTS.find((s) => s.id === state.filters.stage);
@@ -925,27 +1102,51 @@ export function renderPipelineView(container, state, handlers) {
   const hasFilters =
     state.filters.stage !== 'all' || state.filters.risk !== 'all' || state.filters.query.trim() !== '';
   const filterMeta = shell.querySelector('[data-slot="filter-meta"]');
-  const metaFrag = document.createDocumentFragment();
-  const countSpan = document.createElement('span');
-  countSpan.textContent = hasFilters
-    ? `Showing ${filtered.length} of ${activeJobs.length}`
-    : `${activeJobs.length} total`;
-  metaFrag.appendChild(countSpan);
+  const metaSig = `${hasFilters}|${filtered.length}|${activeJobs.length}`;
+  if (metaSig !== cache.metaSig || filterMeta.childNodes.length === 0) {
+    const metaFrag = document.createDocumentFragment();
+    const countSpan = document.createElement('span');
+    countSpan.textContent = hasFilters
+      ? `Showing ${filtered.length} of ${activeJobs.length}`
+      : `${activeJobs.length} total`;
+    metaFrag.appendChild(countSpan);
 
-  if (hasFilters) {
-    const resetBtn = document.createElement('button');
-    resetBtn.type = 'button';
-    resetBtn.className = 'btn btn-ghost';
-    resetBtn.textContent = 'Clear filters';
-    resetBtn.addEventListener('click', () => {
-      handlers.onFilterChange({ query: '', stage: 'all', risk: 'all' });
-    });
-    metaFrag.appendChild(resetBtn);
+    if (hasFilters) {
+      const resetBtn = document.createElement('button');
+      resetBtn.type = 'button';
+      resetBtn.className = 'btn btn-ghost';
+      resetBtn.textContent = 'Clear filters';
+      resetBtn.addEventListener('click', () => {
+        handlers.onFilterChange({ query: '', stage: 'all', risk: 'all' });
+      });
+      metaFrag.appendChild(resetBtn);
+    }
+    filterMeta.replaceChildren(metaFrag);
+    cache.metaSig = metaSig;
   }
-  filterMeta.replaceChildren(metaFrag);
 
   // Results
   const results = shell.querySelector('[data-slot="results"]');
+  const resultsSig = JSON.stringify({
+    activeCount: activeJobs.length,
+    viewMode: state.viewMode || 'table',
+    selectedJobId: state.selectedJobId || null,
+    filters: {
+      stage: state.filters?.stage || 'all',
+      risk: state.filters?.risk || 'all',
+      query: state.filters?.query || '',
+    },
+    writable: Boolean(state.capabilities?.writable),
+    live: liveStatus(state),
+    answeredVersion: state.answeredVersion || 0,
+    timeBucket: activeJobs.length > 0 ? Math.floor(Date.now() / 60000) : 0,
+    jobs: filtered.map((job) => serializeJobForActive(job, state)),
+  });
+
+  if (resultsSig === cache.resultsSig && results.childNodes.length > 0) {
+    return;
+  }
+
   if (filtered.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty-state';
@@ -958,15 +1159,17 @@ export function renderPipelineView(container, state, handlers) {
         : 'Try clearing the search query or stage/risk filter.';
     empty.appendChild(h2);
     empty.appendChild(p);
-    results.replaceChildren(empty);
+    replacePreservingScrollAndFocus(results, empty);
+    cache.resultsSig = resultsSig;
     return;
   }
 
-  if (state.viewMode === 'board') {
-    results.replaceChildren(buildAdaptiveBoard(filtered, state, handlers.onOpenJob));
-  } else {
-    results.replaceChildren(buildActiveTable(filtered, state, handlers.onOpenJob));
-  }
+  const nextContent =
+    state.viewMode === 'board'
+      ? buildAdaptiveBoard(filtered, state, handlers.onOpenJob)
+      : buildActiveTable(filtered, state, handlers.onOpenJob);
+  replacePreservingScrollAndFocus(results, nextContent);
+  cache.resultsSig = resultsSig;
 }
 
 // ---- History View ---------------------------------------------------------
@@ -1086,6 +1289,11 @@ function makeKpiCard(label, value, note = '') {
 
 export function renderHistoryView(container, state, handlers) {
   const shell = ensureHistoryShell(container, handlers);
+  let cache = historyShellState.get(shell);
+  if (!cache) {
+    cache = { kpiSig: '', metaSig: '', resultsSig: '' };
+    historyShellState.set(shell, cache);
+  }
 
   const terminal = (state.jobs || [])
     .filter((j) => TERMINAL_STAGES.has(j.stage))
@@ -1095,8 +1303,11 @@ export function renderHistoryView(container, state, handlers) {
   const splitCount = terminal.filter((j) => j.stage === 'split').length;
   const rejectedCount = terminal.filter((j) => j.stage === 'rejected').length;
 
-  shell.querySelector('[data-slot="subtitle"]').textContent =
-    `${terminal.length} completed · ${mergedCount} merged · ${splitCount} split · ${rejectedCount} rejected`;
+  const sub = shell.querySelector('[data-slot="subtitle"]');
+  const nextSub = `${terminal.length} completed · ${mergedCount} merged · ${splitCount} split · ${rejectedCount} rejected`;
+  if (sub.textContent !== nextSub) {
+    sub.textContent = nextSub;
+  }
 
   const searchInput = shell.querySelector('#history-search');
   if (document.activeElement !== searchInput && searchInput.value !== state.historyFilters.query) {
@@ -1124,53 +1335,94 @@ export function renderHistoryView(container, state, handlers) {
     .filter((ms) => ms !== null);
   const totalDurationMs = durations.reduce((sum, ms) => sum + ms, 0);
   const avgDurationMs = durations.length > 0 ? totalDurationMs / durations.length : NaN;
+  const filteredMerged = filtered.filter((j) => j.stage === 'merged').length;
+  const filteredSplit = filtered.filter((j) => j.stage === 'split').length;
+  const filteredRejected = filtered.filter((j) => j.stage === 'rejected').length;
 
   const kpis = shell.querySelector('[data-slot="kpis"]');
-  const kpiFrag = document.createDocumentFragment();
-  kpiFrag.appendChild(
-    makeKpiCard(
-      'Completed Jobs',
-      String(filtered.length),
-      `${filtered.filter((j) => j.stage === 'merged').length} merged · ${filtered.filter((j) => j.stage === 'split').length} split · ${filtered.filter((j) => j.stage === 'rejected').length} rejected`
-    )
-  );
-  kpiFrag.appendChild(
-    makeKpiCard(
-      'API-Equivalent Cost',
-      costAgg.knownCount > 0 || costAgg.totalCount === 0 ? `$${costAgg.totalUsd.toFixed(2)}` : 'unknown',
-      costAgg.unknownCount > 0
-        ? costAgg.knownCount > 0
-          ? `cost unknown for ${costAgg.unknownCount} of ${costAgg.totalCount} jobs`
-          : `no transcripts for ${costAgg.totalCount} ${costAgg.totalCount === 1 ? 'job' : 'jobs'}`
-        : 'factory agents only'
-    )
-  );
-  kpiFrag.appendChild(
-    makeKpiCard(
-      'Duration',
-      durations.length > 0 ? formatDuration(0, totalDurationMs) : '—',
-      durations.length > 0 ? `avg ${formatDuration(0, avgDurationMs)} per job` : 'no completed timestamps'
-    )
-  );
-  kpis.replaceChildren(kpiFrag);
+  const kpiSig = JSON.stringify({
+    total: filtered.length,
+    merged: filteredMerged,
+    split: filteredSplit,
+    rejected: filteredRejected,
+    knownCount: costAgg.knownCount,
+    unknownCount: costAgg.unknownCount,
+    totalCount: costAgg.totalCount,
+    totalUsd: costAgg.totalUsd,
+    durCount: durations.length,
+    totalDurationMs,
+    avgDurationMs: Number.isFinite(avgDurationMs) ? avgDurationMs : null,
+  });
+
+  if (kpiSig !== cache.kpiSig || kpis.childNodes.length === 0) {
+    const kpiFrag = document.createDocumentFragment();
+    kpiFrag.appendChild(
+      makeKpiCard(
+        'Completed Jobs',
+        String(filtered.length),
+        `${filteredMerged} merged · ${filteredSplit} split · ${filteredRejected} rejected`
+      )
+    );
+    kpiFrag.appendChild(
+      makeKpiCard(
+        'API-Equivalent Cost',
+        costAgg.knownCount > 0 || costAgg.totalCount === 0 ? `$${costAgg.totalUsd.toFixed(2)}` : 'unknown',
+        costAgg.unknownCount > 0
+          ? costAgg.knownCount > 0
+            ? `cost unknown for ${costAgg.unknownCount} of ${costAgg.totalCount} jobs`
+            : `no transcripts for ${costAgg.totalCount} ${costAgg.totalCount === 1 ? 'job' : 'jobs'}`
+          : 'factory agents only'
+      )
+    );
+    kpiFrag.appendChild(
+      makeKpiCard(
+        'Duration',
+        durations.length > 0 ? formatDuration(0, totalDurationMs) : '—',
+        durations.length > 0 ? `avg ${formatDuration(0, avgDurationMs)} per job` : 'no completed timestamps'
+      )
+    );
+    kpis.replaceChildren(kpiFrag);
+    cache.kpiSig = kpiSig;
+  }
 
   const hasFilters = state.historyFilters.stage !== 'all' || state.historyFilters.query.trim() !== '';
   const filterMeta = shell.querySelector('[data-slot="filter-meta"]');
-  const metaFrag = document.createDocumentFragment();
-  const countSpan = document.createElement('span');
-  countSpan.textContent = hasFilters ? `Showing ${filtered.length} of ${terminal.length}` : `${terminal.length} total`;
-  metaFrag.appendChild(countSpan);
-  if (hasFilters) {
-    const resetBtn = document.createElement('button');
-    resetBtn.type = 'button';
-    resetBtn.className = 'btn btn-ghost';
-    resetBtn.textContent = 'Clear filters';
-    resetBtn.addEventListener('click', () => handlers.onHistoryFilterChange({ query: '', stage: 'all' }));
-    metaFrag.appendChild(resetBtn);
+  const metaSig = `${hasFilters}|${filtered.length}|${terminal.length}`;
+  if (metaSig !== cache.metaSig || filterMeta.childNodes.length === 0) {
+    const metaFrag = document.createDocumentFragment();
+    const countSpan = document.createElement('span');
+    countSpan.textContent = hasFilters ? `Showing ${filtered.length} of ${terminal.length}` : `${terminal.length} total`;
+    metaFrag.appendChild(countSpan);
+    if (hasFilters) {
+      const resetBtn = document.createElement('button');
+      resetBtn.type = 'button';
+      resetBtn.className = 'btn btn-ghost';
+      resetBtn.textContent = 'Clear filters';
+      resetBtn.addEventListener('click', () => handlers.onHistoryFilterChange({ query: '', stage: 'all' }));
+      metaFrag.appendChild(resetBtn);
+    }
+    filterMeta.replaceChildren(metaFrag);
+    cache.metaSig = metaSig;
   }
-  filterMeta.replaceChildren(metaFrag);
 
   const results = shell.querySelector('[data-slot="results"]');
+  const resultsSig = JSON.stringify({
+    terminalCount: terminal.length,
+    selectedJobId: state.selectedJobId || null,
+    filters: {
+      stage: state.historyFilters?.stage || 'all',
+      query: state.historyFilters?.query || '',
+    },
+    writable: Boolean(state.capabilities?.writable),
+    live: liveStatus(state),
+    timeBucket: filtered.some((j) => j.started && !j.ended) ? Math.floor(Date.now() / 60000) : 0,
+    jobs: filtered.map(serializeJobForHistory),
+  });
+
+  if (resultsSig === cache.resultsSig && results.childNodes.length > 0) {
+    return;
+  }
+
   if (filtered.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty-state';
@@ -1183,7 +1435,8 @@ export function renderHistoryView(container, state, handlers) {
         : 'Try clearing the search query or outcome filter.';
     empty.appendChild(h2);
     empty.appendChild(p);
-    results.replaceChildren(empty);
+    replacePreservingScrollAndFocus(results, empty);
+    cache.resultsSig = resultsSig;
     return;
   }
 
@@ -1233,6 +1486,7 @@ export function renderHistoryView(container, state, handlers) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `job-open-btn ${job.stage === 'rejected' ? 'is-rejected' : ''}`;
+    btn.dataset.jobId = job.id;
     btn.textContent = job.title || job.id;
     btn.addEventListener('click', () => handlers.onOpenJob(job.id, 'overview'));
     cell.appendChild(btn);
@@ -1317,5 +1571,6 @@ export function renderHistoryView(container, state, handlers) {
 
   table.appendChild(tbody);
   wrapper.appendChild(table);
-  results.replaceChildren(wrapper);
+  replacePreservingScrollAndFocus(results, wrapper);
+  cache.resultsSig = resultsSig;
 }
