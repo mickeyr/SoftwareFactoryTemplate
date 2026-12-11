@@ -134,9 +134,10 @@ cloud sets need GitHub.
 | `template/factory/bin/gate`                | The deterministic gate: `checks.sh`, protected paths, integration tests, Stop hooks        |
 | `template/factory/bin/route`               | Risk and surfaces → reviewers, their models, the builder's model, and Antigravity tiers    |
 | `template/factory/bin/store`               | Publishes job state to a branch; serves the local and remote dashboards                    |
+| `template/factory/bin/dashboard_api.py`    | Local-only JSON API and CSRF/Origin security layer mounted exclusively by `store local`    |
 | `template/factory/bin/dashboard`           | Starts the local or remote dashboard in the background, and stops them                     |
 | `template/factory/dashboard.html`          | Dashboard entry page (zero-build HTML shell)                                               |
-| `template/factory/dashboard/`              | Dashboard styles and native ES modules (pipeline, escalation band, history, inspector)     |
+| `template/factory/dashboard/`              | Dashboard styles and native ES modules (pipeline, backlog & intake, history, inspector, diff viewer) |
 | `template/factory/bin/inline-comments`     | Lists inline comments a branch adds; the gate's optional no-comments check                 |
 | `template/factory/bin/inline-comments-hook`| Optional Antigravity & Claude Code hook that refuses added inline comments                 |
 | `template/factory/bin/portable.py`         | What differs between Linux, macOS and Windows                                              |
@@ -207,21 +208,44 @@ cloud sets need GitHub.
 - **Board (optional).** With `board.enabled`, priorities and sprints decide
   what starts next: the current sprint first, then the highest priority, and
   never a deferred one. Intake rates each issue, and `job board` lists, sets
-  and rolls sprints. On GitHub it is a Projects project (priority, iteration
-  and status fields, through the REST API, not the GraphQL API that cloud
-  sessions refuse); on Gitea, priority labels and milestones.
+  (including `--priority none` and `--sprint none`) and rolls sprints. On
+  GitHub it is a Projects project (priority, iteration and status fields,
+  through the REST API, not the GraphQL API that cloud sessions refuse); on
+  Gitea, priority labels and milestones.
 - **Costs.** `job summary` finds a job's cost in subagent transcripts across
   every Claude Code project folder and Antigravity brain folder, and says
   `unknown` when none is on the machine.
 - **Dashboard.** Zero-build web UI (`factory/dashboard.html` and
   `factory/dashboard/`) with a pinned escalation band for jobs needing human
   input, an Active Pipeline view (6-stage funnel filter, Table and adaptive
-  Board layouts, search and risk filtering), a History view with partial-total
-  cost and duration summaries, a slide-over job inspector with local `proof/`
-  media gallery (or PR link notice in read-only remote mode), GitHub and Gitea
-  links, and automatic light/dark themes. `factory/bin/dashboard start local`
-  (or `start remote`) keeps serving after the terminal closes; `stop` ends them
-  all. Linux and macOS.
+  Board layouts, search, risk filtering, and concurrency slot gauge), a
+  History view with partial-total cost and duration summaries, a slide-over
+  job inspector, GitHub and Gitea links, and automatic light/dark themes.
+  - **Local interactive mode (`factory/bin/store local` / `factory/bin/dashboard start local`):**
+    mounts `factory/bin/dashboard_api.py` on `127.0.0.1` with per-server CSRF
+    and same-origin enforcement. Adds a **Backlog & Intake** view (Factory
+    Queue in exact pickup order with inline Priority/Sprint editing and Roll
+    Ended Sprints when `board.enabled`, `+ New Issue`, and an Other Repo
+    Issues tab to pull existing issues into the queue), **Human-in-the-Loop**
+    actions in the inspector (`needs-human`: Approve & Merge with commit SHA
+    pinning, Send Feedback to Build, Reject; `needs-info`: Post Answer,
+    Reject), inline local `proof/` gallery, and an integrated **Diff Viewer**
+    (file tree sidebar, Unified/Split toggle, clickable `## Where to look`
+    anchors that highlight and scroll to lines, and click-any-line quoting
+    into Feedback).
+  - **Remote read-only mode (`FACTORY_STATE_BRANCH=... factory/bin/store serve` / `factory/bin/dashboard start remote`):**
+    follows the published state branch without mounting any write API; shows
+    clean read-only notices linking directly to the PR and its Files tab for
+    proof media and diffs.
+  - `factory/bin/dashboard start local` (or `start remote`) keeps serving
+    after the terminal closes; `stop` ends them all (Linux and macOS).
+- **CLI helpers (`factory/bin/job`).** Beyond core pipeline orchestration,
+  `factory/bin/job` exposes `approve <job> [--sha <40-hex>] [--json]` (direct
+  forge PR merge with optional SHA pin), `diff <job> [--json]` (structured
+  worktree or forge PR diff plus `## Where to look` anchors), `queue --json`
+  (read-only queue snapshot), `issues --other [--json]` (open non-PR repo
+  issues without the queue label), `enqueue <issue> [--json]` (add the queue
+  label), and `board set <issue> --priority <p>|none --sprint ...`.
 - **Job ids** are the issue number plus a title slug, so they never repeat
   between machines or sessions.
 - **Windows.** The scripts run on Linux, macOS and Windows, and the
@@ -231,7 +255,7 @@ cloud sets need GitHub.
   `GITEA_TOKEN` in the environment. The Dependabot and cloud sets stay
   GitHub only.
 - **Tests** for `job`, `board`, `gate`, `route`, `store`, `dashboard`,
-  `inline-comments`, `portable` and `gitea`.
+  `dashboard_api`, `inline-comments`, `portable` and `gitea`.
 
 ## Working on the template
 

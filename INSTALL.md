@@ -89,12 +89,15 @@ factory/dashboard/api.js
 factory/dashboard/state.js
 factory/dashboard/markdown.js
 factory/dashboard/pipeline.js
+factory/dashboard/backlog.js
 factory/dashboard/inspector.js
+factory/dashboard/diff.js
 factory/dashboard/app.js
 factory/bin/job
 factory/bin/gate
 factory/bin/route
 factory/bin/store
+factory/bin/dashboard_api.py
 factory/bin/dashboard
 factory/bin/inline-comments
 factory/bin/inline-comments-hook
@@ -106,6 +109,7 @@ factory/tests/test_route.py
 factory/tests/test_board.py
 factory/tests/test_store.py
 factory/tests/test_dashboard.py
+factory/tests/test_dashboard_api.py
 factory/tests/test_inline_comments.py
 factory/tests/test_inline_comments_hook.py
 factory/tests/test_portable.py
@@ -174,7 +178,7 @@ From `<template>/optional/dependabot/` (dependabot only):
 .github/scripts/dependabot-issue-text.py
 ```
 
-Copy bytes, not retyped text: `factory/bin/job` is 2,200 lines and one changed
+Copy bytes, not retyped text: `factory/bin/job` is over 3,200 lines and one changed
 character breaks it. Keep line endings as LF, on Windows too (the scripts
 start with `#!` lines, which a CRLF ending breaks). When the project has no
 `.gitattributes` rule that already keeps them LF, add one:
@@ -413,11 +417,19 @@ intake → spec → build → gate → review → approve, one PR per issue. Sta
 `factory/checks.sh`, run by the gate (`factory/bin/gate <job-id>`), which then
 runs the integration tests for the branch's changed integration test files
 (`integration.paths` and `integration.command` in `factory/config.json`; one
-command for every platform, or one each for `linux`, `macos` and `windows`). Dashboard: `factory/bin/dashboard start local`
-(Linux and macOS; it serves in the background, and `factory/bin/dashboard stop`
-stops it) or `python3 factory/bin/store local` in a terminal of its own,
-then open http://127.0.0.1:8000/dashboard.html. Tests of the factory itself:
-`python3 -m unittest discover -s factory/tests`.
+command for every platform, or one each for `linux`, `macos` and `windows`).
+Dashboard: `factory/bin/dashboard start local` (Linux and macOS; serves in the
+background, and `factory/bin/dashboard stop` stops it) or
+`python3 factory/bin/store local` in a terminal of its own, then open
+http://127.0.0.1:8000/dashboard.html. Local mode mounts
+`factory/bin/dashboard_api.py` for Backlog & Repo Intake (queue ordering,
+priority/sprint editing, rolling ended sprints, filing and enqueueing issues),
+human-in-the-loop actions (Approve & Merge, Send Feedback, Answer, Reject),
+inline `proof/` media, and an integrated Diff Viewer with `## Where to look`
+line jumps. Useful CLI subcommands on `factory/bin/job`: `queue --json`,
+`board set <issue> --priority <p>|none --sprint ...`, `issues --other`,
+`enqueue <issue>`, `diff <job> [--json]`, and `approve <job> [--sha <sha>]`.
+Tests of the factory itself: `python3 -m unittest discover -s factory/tests`.
 
 Each job works in its own git worktree, a full checkout of the repo at
 `.worktrees/<job-id>` (gitignored). A tool run from the repo root that doesn't
@@ -429,6 +441,7 @@ Code cloud sessions refuse GraphQL, and the REST API with `GITEA_TOKEN` for
 Gitea. With
 `FACTORY_STATE_BRANCH=factory-state` set, every save also publishes the job's
 `job.json` and `*.md` files to that branch; follow a factory running elsewhere
+in read-only mode (no write API mounted; proof and diff link out to the PR)
 with `FACTORY_STATE_BRANCH=factory-state factory/bin/dashboard start remote`
 (or `factory/bin/store serve` in a terminal of its own) and
 http://127.0.0.1:8001/dashboard.html.
@@ -511,7 +524,11 @@ Then tell the user, in a few lines:
   Antigravity or Claude Code from the project root.
 - Every job ends as a PR. The approver merges what it approves; the rest wait
   labeled `factory:needs-human`. Approve one by merging it on GitHub (or
-  Gitea), or tell the factory what to change with `/factory <anything>`.
+  Gitea) or directly from the local dashboard (`factory/bin/dashboard start
+  local` / `python3 factory/bin/store local`), where you can also inspect diffs
+  with `## Where to look` highlights, quote lines into feedback, answer
+  `needs-info` questions, and triage the backlog. You can also steer jobs from
+  chat with `/factory <anything>`.
 - Models follow risk:
   - In **Antigravity**, `intake` defaults to `inherit` (configurable via
     `antigravity.intake` in `factory/config.json`), and `factory/bin/route`
@@ -569,12 +586,15 @@ factory/dashboard/api.js
 factory/dashboard/state.js
 factory/dashboard/markdown.js
 factory/dashboard/pipeline.js
+factory/dashboard/backlog.js
 factory/dashboard/inspector.js
+factory/dashboard/diff.js
 factory/dashboard/app.js
 factory/bin/job
 factory/bin/gate
 factory/bin/route
 factory/bin/store
+factory/bin/dashboard_api.py
 factory/bin/dashboard
 factory/bin/inline-comments
 factory/bin/inline-comments-hook
@@ -586,6 +606,7 @@ factory/tests/test_route.py
 factory/tests/test_board.py
 factory/tests/test_store.py
 factory/tests/test_dashboard.py
+factory/tests/test_dashboard_api.py
 factory/tests/test_inline_comments.py
 factory/tests/test_inline_comments_hook.py
 factory/tests/test_portable.py

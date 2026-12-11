@@ -46,6 +46,12 @@ export function hasDiffRenderer() {
   return typeof diffRenderer === 'function';
 }
 
+export function isDiffTabVisible(job, state) {
+  if (!hasDiffRenderer()) return false;
+  if (state?.capabilities?.writable) return true;
+  return Boolean(job?.pr_url || job?.pr);
+}
+
 export function setReviewedDiffSha(jobId, sha) {
   if (typeof jobId !== 'string' || !jobId) return false;
   if (sha === null || sha === undefined || sha === '') {
@@ -76,6 +82,7 @@ export function appendToFeedback(snippet) {
       : null;
 
   if (textarea) {
+    if (textarea.disabled) return false;
     const cur = textarea.value;
     const next = !cur ? text : cur.endsWith('\n') ? `${cur}${text}` : `${cur}\n${text}`;
     textarea.value = next;
@@ -83,6 +90,9 @@ export function appendToFeedback(snippet) {
     const draftKey = textarea.dataset.draftKey;
     if (draftKey) {
       composerDrafts.set(draftKey, next);
+    }
+    if (typeof textarea.scrollIntoView === 'function') {
+      textarea.scrollIntoView({ block: 'nearest' });
     }
     textarea.focus();
     if (typeof textarea.setSelectionRange === 'function') {
@@ -353,7 +363,7 @@ function createHeader(job, state, activeTab, handlers) {
 
   const tabDefs = [
     { id: 'overview', label: 'Overview & Proof', visible: true },
-    { id: 'diff', label: 'Diff', visible: hasDiffRenderer() },
+    { id: 'diff', label: 'Diff', visible: isDiffTabVisible(job, state) },
     { id: 'notes', label: `Notes & Reviews (${inspectorCache.files.length})`, visible: true },
   ];
 
@@ -1049,6 +1059,7 @@ function openRejectDialog(job, ctx, onConfirmed) {
       await postApi(`/api/jobs/${encodeURIComponent(job.id)}/reject`, { reason });
       composerDrafts.delete(`${job.id}:needs-human`);
       composerDrafts.delete(`${job.id}:needs-info`);
+      reviewedDiffShas.delete(job.id);
       busy = false;
       dialog.close('confirmed');
     } catch (err) {
@@ -1197,6 +1208,7 @@ function openApproveDialog(job, ctx, onConfirmed) {
       const payload = reviewedSha ? { sha: reviewedSha } : {};
       mergeResult = await postApi(`/api/jobs/${encodeURIComponent(job.id)}/approve`, payload);
       composerDrafts.delete(`${job.id}:needs-human`);
+      reviewedDiffShas.delete(job.id);
       busy = false;
       dialog.close('confirmed');
     } catch (err) {
@@ -1417,6 +1429,7 @@ function buildDefaultActionBar(actionBar, ctx) {
       if (isHuman) {
         await postApi(`/api/jobs/${encodeURIComponent(latestCtx.job.id)}/feedback`, { text });
         composerDrafts.delete(draftKey);
+        reviewedDiffShas.delete(latestCtx.job.id);
         textarea.value = '';
         setBusy(false);
         latestCtx.announce(`Feedback sent for ${latestCtx.job.id}. Job returned to build.`, 'polite');
@@ -1541,9 +1554,6 @@ export function renderInspector(container, state, handlers) {
   container.hidden = false;
   if (scrim) scrim.hidden = false;
 
-  const activeTab =
-    state.inspectorTab === 'diff' && !hasDiffRenderer() ? 'overview' : state.inspectorTab || 'overview';
-
   let shouldFocusClose = justOpened;
 
   const draw = () => {
@@ -1551,8 +1561,9 @@ export function renderInspector(container, state, handlers) {
     if (!activeJob || handlers.getState().selectedJobId !== job.id) return;
 
     const curState = handlers.getState();
+    const diffVisible = isDiffTabVisible(activeJob, curState);
     const curTab =
-      curState.inspectorTab === 'diff' && !hasDiffRenderer()
+      curState.inspectorTab === 'diff' && !diffVisible
         ? 'overview'
         : curState.inspectorTab || 'overview';
 
@@ -1566,7 +1577,7 @@ export function renderInspector(container, state, handlers) {
         : inspectorCache.files[0] || null;
 
     const sig = computeInspectorSignature(activeJob, curState, curTab, activeFile, inspectorCache, {
-      hasDiff: hasDiffRenderer(),
+      hasDiff: diffVisible,
       hasActionBar: Boolean(actionBarRenderer) || Boolean(curState.capabilities?.writable),
     });
 
@@ -1587,29 +1598,46 @@ export function renderInspector(container, state, handlers) {
 
     const newHeader = createHeader(activeJob, curState, curTab, handlers);
 
-    const body = document.createElement('div');
-    body.className = 'inspector-body';
+    const diffCtx = {
+      job: activeJob,
+      state: curState,
+      files: inspectorCache.files,
+      texts: inspectorCache.texts,
+      refreshNow: handlers.onRefresh,
+      announce: handlers.onAnnounce,
+      closeInspector: handlers.onClose,
+    };
 
-    if (curTab === 'diff' && diffRenderer) {
-      const diffPane = document.createElement('div');
-      diffPane.className = 'inspector-pane';
-      diffPane.id = 'inspector-panel-diff';
-      diffPane.setAttribute('role', 'tabpanel');
-      diffPane.setAttribute('aria-labelledby', 'inspector-tab-diff');
-      diffRenderer(diffPane, {
-        job: activeJob,
-        state: curState,
-        files: inspectorCache.files,
-        texts: inspectorCache.texts,
-        refreshNow: handlers.onRefresh,
-        announce: handlers.onAnnounce,
-        closeInspector: handlers.onClose,
-      });
-      body.appendChild(diffPane);
-    } else if (curTab === 'notes') {
-      body.appendChild(buildNotesPane(activeJob, curState, handlers));
-    } else {
-      body.appendChild(buildOverviewPane(activeJob, curState, handlers));
+    const existingDiffPane =
+      curTab === 'diff' && existingBody
+        ? existingBody.querySelector(':scope > #inspector-panel-diff')
+        : null;
+    const reuseDiffBody = Boolean(
+      existingDiffPane &&
+      diffRenderer &&
+      existingDiffPane.dataset.jobId === activeJob.id
+    );
+
+    let body = existingBody;
+    let targetDiffPane = reuseDiffBody ? existingDiffPane : null;
+    if (!reuseDiffBody) {
+      body = document.createElement('div');
+      body.className = 'inspector-body';
+
+      if (curTab === 'diff' && diffRenderer) {
+        const diffPane = document.createElement('div');
+        diffPane.className = 'inspector-pane diff-pane';
+        diffPane.id = 'inspector-panel-diff';
+        diffPane.dataset.jobId = activeJob.id;
+        diffPane.setAttribute('role', 'tabpanel');
+        diffPane.setAttribute('aria-labelledby', 'inspector-tab-diff');
+        body.appendChild(diffPane);
+        targetDiffPane = diffPane;
+      } else if (curTab === 'notes') {
+        body.appendChild(buildNotesPane(activeJob, curState, handlers));
+      } else {
+        body.appendChild(buildOverviewPane(activeJob, curState, handlers));
+      }
     }
 
     const actionCtx = {
@@ -1625,7 +1653,9 @@ export function renderInspector(container, state, handlers) {
 
     if (existingHeader && existingBody && existingActionBar) {
       existingHeader.replaceWith(newHeader);
-      existingBody.replaceWith(body);
+      if (!reuseDiffBody) {
+        existingBody.replaceWith(body);
+      }
       syncActionBar(existingActionBar, actionCtx);
     } else {
       const actionBar = document.createElement('div');
@@ -1634,6 +1664,10 @@ export function renderInspector(container, state, handlers) {
       actionBar.hidden = true;
       syncActionBar(actionBar, actionCtx);
       container.replaceChildren(newHeader, body, actionBar);
+    }
+
+    if (targetDiffPane && diffRenderer) {
+      diffRenderer(targetDiffPane, diffCtx);
     }
 
     if (shouldFocusClose) {
@@ -1645,7 +1679,7 @@ export function renderInspector(container, state, handlers) {
         const nextTabBtn = document.getElementById(focusedTabId);
         if (nextTabBtn && newHeader.contains(nextTabBtn)) nextTabBtn.focus();
       }
-      if (prevScrollTop > 0) {
+      if (!reuseDiffBody && prevScrollTop > 0) {
         body.scrollTop = prevScrollTop;
       }
     }

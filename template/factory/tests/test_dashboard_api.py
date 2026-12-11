@@ -507,10 +507,12 @@ class LocalAPITest(unittest.TestCase):
         status, _, _ = self.request("GET", "/api/capabilities", port=ro_port)
         self.assertEqual(status, 404)
 
-        # GET /api/backlog and /api/issues/other -> 404
+        # GET /api/backlog, /api/issues/other, and /api/jobs/001-a/diff -> 404
         status, _, _ = self.request("GET", "/api/backlog", port=ro_port)
         self.assertEqual(status, 404)
         status, _, _ = self.request("GET", "/api/issues/other", port=ro_port)
+        self.assertEqual(status, 404)
+        status, _, _ = self.request("GET", "/api/jobs/001-a/diff", port=ro_port)
         self.assertEqual(status, 404)
 
         # POST /api/* -> 405 (or 404)
@@ -920,6 +922,96 @@ class LocalAPITest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(data.decode("utf-8"))["items"], [{"issue": 2}])
         self.assertEqual(len(self.calls), 2)
+
+    def test_job_diff_get_dispatches_and_is_uncached(self):
+        diff_payload = {
+            "job_id": "001-a",
+            "source": "worktree",
+            "head_sha": "a" * 40,
+            "base_branch": "main",
+            "truncated": False,
+            "total_additions": 3,
+            "total_deletions": 1,
+            "files": [
+                {
+                    "path": "src/app.py",
+                    "old_path": None,
+                    "status": "modified",
+                    "binary": False,
+                    "additions": 3,
+                    "deletions": 1,
+                    "hunks": [],
+                }
+            ],
+            "where_to_look": ["src/app.py: added helper"],
+        }
+        self.next_result = subprocess.CompletedProcess([], 0, stdout=json.dumps(diff_payload) + "\n", stderr="")
+        status, headers, data = self.request("GET", "/api/jobs/001-a/diff")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        self.assertEqual(headers.get("Content-Type"), "application/json; charset=utf-8")
+        body = json.loads(data.decode("utf-8"))
+        self.assertEqual(body, {**diff_payload, "ok": True})
+        self.assertEqual(len(self.calls), 1)
+        cmd, kwargs = self.calls[0]
+        self.assertEqual(cmd, [sys.executable, str(self.factory / "bin" / "job"), "diff", "001-a", "--json"])
+        self.assertIsNone(kwargs["input"])
+        self.assertEqual(kwargs["timeout"], 60)
+
+        # Not cached: immediate repeat request invokes runner again
+        updated_payload = {**diff_payload, "source": "pr", "total_additions": 5}
+        self.next_result = subprocess.CompletedProcess([], 0, stdout=json.dumps(updated_payload) + "\n", stderr="")
+        status, _, data = self.request("GET", "/api/jobs/001-a/diff")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data.decode("utf-8")), {**updated_payload, "ok": True})
+        self.assertEqual(len(self.calls), 2)
+
+    def test_job_diff_validation_and_error_mapping(self):
+        # Invalid job_id -> 400 or 404 without invoking runner
+        for bad_path, expected_status in (
+            ("/api/jobs/bad_id/diff", 400),
+            ("/api/jobs/12-short/diff", 400),
+            ("/api/jobs/%D9%A1%D9%A2%D9%A3-a/diff", 400),
+            ("/api/jobs/../diff", 400),
+            ("/api/jobs/../etc/diff", 404),
+            ("/api/jobs/..%2Fetc/diff", 404),
+            ("/api/jobs/001-a/diff/extra", 404),
+        ):
+            status, _, data = self.request("GET", bad_path)
+            self.assertEqual(status, expected_status, f"path={bad_path!r}")
+            self.assertEqual(json.loads(data.decode("utf-8"))["ok"], False)
+
+        # Foreign Host -> 403 without invoking runner
+        status, _, _ = self.request("GET", "/api/jobs/001-a/diff", host=f"evil.example:{self.port}")
+        self.assertEqual(status, 403)
+        self.assertEqual(self.calls, [])
+
+        # Missing job / forge 404 -> 404
+        for stderr, expected in (
+            ("job: no job 999-missing\n", 404),
+            ("job: `gh api repos/o/r/pulls/42` failed: HTTP 404 Not Found\n", 404),
+            ("job: `gh api repos/o/r/pulls/42` failed: HTTP 500 Internal Server Error\n", 502),
+        ):
+            self.next_result = subprocess.CompletedProcess([], 1, stdout="", stderr=stderr)
+            status, headers, data = self.request("GET", "/api/jobs/999-missing/diff")
+            self.assertEqual(status, expected, stderr)
+            self.assertEqual(headers.get("Cache-Control"), "no-store")
+            body = json.loads(data.decode("utf-8"))
+            self.assertEqual(body["ok"], False)
+            self.assertFalse(body["error"].startswith("job: "))
+
+        # Timeout -> 504
+        self.next_exc = subprocess.TimeoutExpired(["job", "diff", "001-a", "--json"], 60)
+        status, _, data = self.request("GET", "/api/jobs/001-a/diff")
+        self.assertEqual(status, 504)
+        self.assertEqual(json.loads(data.decode("utf-8"))["ok"], False)
+
+        # Malformed or non-object JSON -> 502
+        for bad_stdout in ("not json\n", "[1, 2]\n"):
+            self.next_result = subprocess.CompletedProcess([], 0, stdout=bad_stdout, stderr="")
+            status, _, data = self.request("GET", "/api/jobs/001-a/diff")
+            self.assertEqual(status, 502, bad_stdout)
+            self.assertEqual(json.loads(data.decode("utf-8"))["ok"], False)
 
 
 if __name__ == "__main__":

@@ -46,12 +46,16 @@ class FakeGitea(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length)) if length else None
         path = url.path.removeprefix("/api/v1/")
         self.server.calls.append((self.command, path, query, body, self.headers.get("Authorization")))
+        self.server.headers.append(dict(self.headers))
         answer = self.server.answers.get(f"{self.command} {path}", (404, {"message": "not found"}))
         status, data = answer if isinstance(answer, tuple) else (200, answer)
         if isinstance(data, list) and "limit" in query:
             size, page = int(query["limit"]), int(query.get("page", 1))
             data = data[(page - 1) * size:page * size]
-        payload = b"" if data is None else json.dumps(data).encode()
+        if isinstance(data, bytes):
+            payload = data
+        else:
+            payload = b"" if data is None else json.dumps(data).encode()
         self.send_response(status)
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
@@ -66,7 +70,7 @@ class FakeGitea(http.server.BaseHTTPRequestHandler):
 class GiteaTest(unittest.TestCase):
     def setUp(self):
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeGitea)
-        self.server.calls, self.server.answers = [], {}
+        self.server.calls, self.server.answers, self.server.headers = [], {}, []
         threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -198,6 +202,34 @@ class CallTest(GiteaTest):
         self.assertEqual(self.call(f"{REPO}/issues/5/sub_issues?per_page=100&page=1"), [])
         self.assertIsNone(self.call(f"{REPO}/issues/5/sub_issues", "-X", "POST", "-F", "sub_issue_id=9"))
         self.assertEqual(self.server.calls, [])
+
+    def test_raw_fetches_plain_diff_text_with_auth_header_and_maps_http_errors(self):
+        diff_text = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-old\n+new\n"
+        self.server.answers[f"GET {REPO}/pulls/4.diff"] = diff_text.encode("utf-8")
+
+        got = gitea.raw(self.url, f"{REPO}/pulls/4.diff")
+        self.assertEqual(got, diff_text)
+        self.assertEqual(self.server.calls[-1][0], "GET")
+        self.assertEqual(self.server.calls[-1][1], f"{REPO}/pulls/4.diff")
+        self.assertEqual(self.server.calls[-1][4], "token secret")
+        self.assertEqual(self.server.headers[-1].get("Accept"), "text/plain")
+
+        got_custom = gitea.raw(self.url, f"{REPO}/pulls/4.diff", accept="text/x-diff")
+        self.assertEqual(got_custom, diff_text)
+        self.assertEqual(self.server.headers[-1].get("Accept"), "text/x-diff")
+
+        with self.assertRaisesRegex(gitea.Error, "HTTP 404"):
+            gitea.raw(self.url, f"{REPO}/pulls/999.diff")
+
+        del os.environ[gitea.TOKEN_ENV]
+        with self.assertRaisesRegex(gitea.Error, "set GITEA_TOKEN"):
+            gitea.raw(self.url, f"{REPO}/pulls/4.diff")
+
+        os.environ[gitea.TOKEN_ENV] = "secret"
+        self.server.shutdown()
+        self.server.server_close()
+        with self.assertRaisesRegex(gitea.Error, "can't reach http://127.0.0.1"):
+            gitea.raw(self.url, f"{REPO}/pulls/4.diff")
 
 
 class JobOnGiteaTest(GiteaTest):
