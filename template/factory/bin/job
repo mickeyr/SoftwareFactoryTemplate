@@ -7,9 +7,10 @@ it and refuses anything else. GitHub side effects that belong to a transition
 orchestrator never improvises them.
 
 Usage:
-  job queue                      what /factory run should do with each labeled issue; an issue
+  job queue [--json]             what /factory run should do with each labeled issue; an issue
                                  whose `Depends on #N` issues aren't closed as completed holds,
-                                 and a split issue is closed once every slice is closed as completed
+                                 and a split issue is closed once every slice is closed as completed;
+                                 `--json` prints a strictly read-only JSON snapshot for the dashboard
   job create <issue>             new job for an open `factory` issue that no `Depends on #N`
                                  holds; checks out a freshly fetched origin/<base> (detached) in
                                  the job's worktree for intake to read; prints the job id
@@ -29,7 +30,7 @@ Usage:
   job copilot                    needs-human → build for each job whose PR has a new Copilot review with comments
   job board                      with `board` on in config.json: each open `factory` issue's priority and
                                  sprint, in the order `job queue` starts them, and the current sprint
-  job board set <issue> [--priority <p>] [--sprint current|next|none|<title>]
+  job board set <issue> [--priority <p>|none] [--sprint current|next|none|<title>]
                                  set an open issue's priority and sprint on the board
   job board roll                 move every open `factory` issue whose sprint has ended into the current sprint
   job feedback <job>             needs-human → build, with your feedback (stdin) as feedback-<k>.md
@@ -40,6 +41,8 @@ Usage:
   job pr <job>                   the job's pull request as `<number> <url>`; opens it as a draft
                                  from the job branch when the branch has none
   job issue <title>              new `factory` issue with your text (stdin) as its body; prints its number
+  job issues --other [--json]    open non-PR issues without the queue label, newest first (up to 200)
+  job enqueue <issue> [--json]   add the queue label to an open non-PR issue (idempotent)
   job answer <issue>             post your text (stdin) as a comment on the issue; prints the comment's link
   job agents <job> <json>        record the routed agent set (called by factory/bin/route)
   job sync <job>                 refresh reviews, gate and cost from the job's files, and the model
@@ -870,22 +873,27 @@ def gh_json_body(body, *args):
 
 
 def board_set(number, priority=None, sprint=None, status=None):
-    """Set an open issue's priority, sprint (a sprint from board_sprints, or False to clear it) and, on GitHub,
-    status. None leaves that one as it is."""
+    """Set an open issue's priority (a name from board.priorities, or False to clear it),
+    sprint (a sprint from board_sprints, or False to clear it) and, on GitHub, status.
+    None leaves that one as it is."""
     if GITEA:
         require(status is None, "Gitea has no board status")
         if priority is not None:
             prefix = BOARD["label_prefix"]
             have = [lb["name"] for lb in api_json(f"issues/{number}")["labels"] if lb["name"].startswith(prefix)]
-            label(number, add=None if prefix + priority in have else prefix + priority,
-                  remove=[name for name in have if name != prefix + priority])
+            if priority is False:
+                label(number, remove=have)
+            else:
+                label(number, add=None if prefix + priority in have else prefix + priority,
+                      remove=[name for name in have if name != prefix + priority])
         if sprint is not None:
             api(f"issues/{number}", "-X", "PATCH", "-F", f"milestone={sprint['id'] if sprint else 0}")
         return
     fields = project_fields()
     updates = []
     if priority is not None:
-        updates.append({"id": fields["priority"]["id"], "value": option_id(fields["priority"], priority)})
+        updates.append({"id": fields["priority"]["id"],
+                        "value": None if priority is False else option_id(fields["priority"], priority)})
     if sprint is not None:
         updates.append({"id": fields["sprint"]["id"], "value": sprint["id"] if sprint else None})
     if status is not None:
@@ -895,6 +903,8 @@ def board_set(number, priority=None, sprint=None, status=None):
         return
     item = _item_ids.get(int(number)) or project_items().get(int(number), {}).get("item")
     if item is None:
+        if all(u["value"] is None for u in updates):
+            return
         owner, name = repo().split("/")
         item = json.loads(gh("api", f"{project_path()}/items", "-X", "POST", "-f", "type=Issue",
                              "-f", f"owner={owner}", "-f", f"repo={name}", "-F", f"number={number}"))["id"]
@@ -946,9 +956,12 @@ def cmd_board(args):
     elif len(args) >= 4 and args[0] == "set" and args[1].isdigit() and len(args) % 2 == 0:
         opts = dict(zip(args[2::2], args[3::2]))
         require(set(opts) <= {"--priority", "--sprint"}, f"unknown option in: {' '.join(args)}")
-        priority = opts.get("--priority")
-        require(priority is None or priority in BOARD["priorities"],
-                f"priority {priority!r} isn't one of {', '.join(BOARD['priorities'])} (board.priorities)")
+        priority = None
+        if "--priority" in opts:
+            want = opts["--priority"]
+            priority = False if want == "none" else want
+            require(priority is False or priority in BOARD["priorities"],
+                    f"priority {want!r} isn't one of {', '.join(BOARD['priorities'])} or 'none' (board.priorities)")
         sprint = None
         if "--sprint" in opts:
             want = opts["--sprint"]
@@ -957,8 +970,8 @@ def cmd_board(args):
             require(sprint is not None, f"no sprint {want!r}: the sprints are {', '.join(s['title'] for s in sprints)}")
         board_set(args[1], priority=priority, sprint=sprint)
         print(f"#{args[1]}: " + ", ".join(
-            ([f"priority {priority}"] if priority else []) + ([f"sprint {sprint['title'] if sprint else 'none'}"]
-                                                             if "--sprint" in opts else [])))
+            ([f"priority {priority or 'none'}"] if "--priority" in opts else [])
+            + ([f"sprint {sprint['title'] if sprint else 'none'}"] if "--sprint" in opts else [])))
     else:
         die(f"bad arguments: board {' '.join(args)}\n\n{__doc__.strip()}")
 
@@ -1806,9 +1819,10 @@ def cmd_create(number):
     print(job_id)
 
 
-def split_parent(number, slices):
+def split_parent(number, slices, read_only=False):
     """(action, note) for the open parent of a split, closing it as completed
-    once every slice the factory filed for it is closed as completed."""
+    once every slice the factory filed for it is closed as completed (unless
+    `read_only` is true, in which case it only reports status)."""
     if not slices:
         return "wait", "split, but no slices are recorded; a person must close the issue"
     never, pending = [], []
@@ -1824,10 +1838,112 @@ def split_parent(number, slices):
         return "wait", f"split; {', '.join(never)}; a person must close the issue"
     if pending:
         return "skip", f"split; waiting for {', '.join(pending)}"
+    if read_only:
+        return "skip", "split; every slice is closed as completed"
     if GITEA:
         label(number, add=LABELS["completed"])
     api(f"issues/{number}", "-X", "PATCH", "-f", "state=closed", "-f", "state_reason=completed")
     return "skip", "split; closed, because every slice is closed as completed"
+
+
+def compute_queue(issues, jobs, entries, current, read_only=False):
+    """Pure queue computation shared by `job queue` and `job queue --json`.
+
+    Returns a list of item dicts in pickup order (`running`, then `replied`,
+    then board-ranked `new`, assigned `order` 1..N with concurrency slots
+    applied), followed by waiting/blocked/skipped items with `order: None`.
+    When `read_only` is true, split parents are never closed.
+    """
+    jobs_by_issue = jobs if isinstance(jobs, dict) else {j["issue"]: j for j in jobs}
+    enabled = board_on()
+    deferred_set = set(BOARD.get("deferred", [])) if enabled else set()
+    open_numbers = {i["number"] for i in issues}
+    running_rows, replied_rows, new_rows, other_rows = [], [], [], []
+
+    def make_item(action, n, j, note, issue=None):
+        entry = entries.get(n, {}) if enabled else {}
+        priority = entry.get("priority")
+        return {
+            "order": None,
+            "issue": n,
+            "title": issue["title"] if issue is not None else j["title"],
+            "url": (issue.get("html_url") or "") if issue is not None else (j.get("issue_url") or ""),
+            "action": action,
+            "note": note,
+            "priority": priority,
+            "sprint_id": entry.get("sprint"),
+            "sprint_title": None,
+            "deferred": bool(enabled and priority in deferred_set),
+            "job_id": j["id"] if j else None,
+            "stage": j["stage"] if j else None,
+            "labels": [lb["name"] for lb in (issue.get("labels") or [])] if issue is not None else [],
+        }
+
+    for issue in sorted(issues, key=lambda i: i["number"]):
+        n = issue["number"]
+        j = jobs_by_issue.get(n)
+        if not j:
+            deps = dependencies(issue.get("body"))
+            action, note = dependency_action(n, deps, dependency_states(n, deps))
+            priority = entries.get(n, {}).get("priority") if enabled else None
+            if action == "new" and priority in deferred_set:
+                other_rows.append(make_item("wait", n, None,
+                                            f"priority {priority} is deferred (board.deferred)", issue))
+            elif action == "new":
+                new_rows.append(make_item("new", n, None, "", issue))
+            else:
+                other_rows.append(make_item(action, n, None, note, issue))
+        elif j["stage"] == "needs-info":
+            if replied_since_question(fetch_issue(n)):
+                replied_rows.append(make_item("resume", n, j, "author replied", issue))
+            else:
+                other_rows.append(make_item("wait", n, j, "waiting for the author", issue))
+        elif j["stage"] == "needs-human":
+            other_rows.append(make_item("wait", n, j,
+                                        f"merge PR #{j['pr']}, or give feedback" if j["pr"] else "give feedback",
+                                        issue))
+        elif j["stage"] == "rejected":
+            other_rows.append(make_item("skip", n, j,
+                                        f"rejected; delete factory/jobs/{j['id']} to retry", issue))
+        elif j["stage"] == "merged":
+            other_rows.append(make_item("skip", n, j, "merged", issue))
+        elif j["stage"] == "split":
+            action, note = split_parent(n, j.get("slices") or [], read_only=read_only)
+            other_rows.append(make_item(action, n, j, note, issue))
+        else:
+            running_rows.append(make_item("resume", n, j, f"round {j['round']}", issue))
+
+    for n, j in sorted(jobs_by_issue.items()):
+        if n not in open_numbers and j["stage"] not in TERMINAL | WAITING:
+            other_rows.append(make_item("skip", n, j,
+                                        f"issue is closed or no longer labeled {LABELS['queue']}"))
+
+    # Jobs already in a running stage hold a slot whether or not an agent is on them.
+    if enabled:
+        new_rows.sort(key=lambda item: (board_rank(entries.get(item["issue"], {}), current), item["issue"]))
+    slots = CONCURRENCY - len(running(jobs_by_issue.values()))
+    rows = list(running_rows)
+    for item in replied_rows + new_rows:
+        if slots > 0:
+            rows.append(item)
+            slots -= 1
+        else:
+            rows.append({**item, "action": "hold", "note": f"concurrency {CONCURRENCY} reached"})
+    for idx, item in enumerate(rows, start=1):
+        item["order"] = idx
+    return rows + other_rows
+
+
+def serialize_sprint(sprint):
+    """JSON-serializable sprint dict with ISO date strings, or None."""
+    if sprint is None:
+        return None
+    return {
+        "id": sprint["id"],
+        "title": sprint["title"],
+        "start": sprint["start"].isoformat() if sprint.get("start") else None,
+        "end": sprint["end"].isoformat() if sprint.get("end") else None,
+    }
 
 
 def cmd_queue():
@@ -1851,54 +1967,127 @@ def cmd_queue():
     if board_on():
         entries = board_entries(issues)
         current = current_sprint(board_sprints(), today())
-    open_numbers = {i["number"] for i in issues}
-    running_rows, replied_rows, new_rows, other_rows = [], [], [], []
-    for issue in sorted(issues, key=lambda i: i["number"]):
-        n = issue["number"]
-        j = jobs.get(n)
-        if not j:
-            deps = dependencies(issue["body"])
-            action, note = dependency_action(n, deps, dependency_states(n, deps))
-            priority = entries.get(n, {}).get("priority")
-            if action == "new" and priority in BOARD.get("deferred", []):
-                other_rows.append(("wait", n, "-", "-", f"priority {priority} is deferred (board.deferred)"))
-            elif action == "new":
-                new_rows.append(("new", n, "-", "-", issue["title"]))
-            else:
-                other_rows.append((action, n, "-", "-", note))
-        elif j["stage"] == "needs-info":
-            if replied_since_question(fetch_issue(n)):
-                replied_rows.append(("resume", n, j["id"], j["stage"], "author replied"))
-            else:
-                other_rows.append(("wait", n, j["id"], j["stage"], "waiting for the author"))
-        elif j["stage"] == "needs-human":
-            other_rows.append(("wait", n, j["id"], j["stage"], f"merge PR #{j['pr']}, or give feedback"
-                               if j["pr"] else "give feedback"))
-        elif j["stage"] == "rejected":
-            other_rows.append(("skip", n, j["id"], j["stage"], f"rejected; delete factory/jobs/{j['id']} to retry"))
-        elif j["stage"] == "merged":
-            other_rows.append(("skip", n, j["id"], j["stage"], "merged"))
-        elif j["stage"] == "split":
-            action, note = split_parent(n, j.get("slices") or [])
-            other_rows.append((action, n, j["id"], j["stage"], note))
-        else:
-            running_rows.append(("resume", n, j["id"], j["stage"], f"round {j['round']}"))
-    for n, j in sorted(jobs.items()):
-        if n not in open_numbers and j["stage"] not in TERMINAL | WAITING:
-            other_rows.append(("skip", n, j["id"], j["stage"], f"issue is closed or no longer labeled {LABELS['queue']}"))
-    # Jobs already in a running stage hold a slot whether or not an agent is on them.
-    if board_on():
-        new_rows.sort(key=lambda row: (board_rank(entries[row[1]], current), row[1]))
-    slots = CONCURRENCY - len(running(jobs.values()))
-    rows = list(running_rows)
-    for row in replied_rows + new_rows:
-        if slots > 0:
-            rows.append(row)
-            slots -= 1
-        else:
-            rows.append(("hold",) + row[1:4] + (f"concurrency {CONCURRENCY} reached",))
-    for row in rows + other_rows:
-        print("\t".join(str(c) for c in row))
+    for item in compute_queue(issues, jobs, entries, current, read_only=False):
+        print("\t".join([
+            item["action"],
+            str(item["issue"]),
+            item["job_id"] or "-",
+            item["stage"] or "-",
+            item["title"] if item["action"] == "new" else item["note"],
+        ]))
+
+
+def cmd_queue_json():
+    """Read-only JSON queue snapshot for HTTP GET /api/backlog.
+
+    Reads jobs via peek_jobs() without taking any .lock file and never
+    advances jobs, closes merged state-branch jobs, or closes split parents.
+    """
+    jobs = {j["issue"]: j for j in peek_jobs()}
+    issues = queue_issues()
+    enabled = board_on()
+    sprints, entries, current = [], {}, None
+    if enabled:
+        entries = board_entries(issues)
+        sprints = board_sprints()
+        current = current_sprint(sprints, today())
+    sprint_titles = {s["id"]: s["title"] for s in sprints}
+    items = compute_queue(issues, jobs, entries, current, read_only=True)
+    for item in items:
+        sprint_id = item["sprint_id"]
+        item["sprint_title"] = sprint_titles.get(sprint_id) if sprint_id is not None else None
+    payload = {
+        "board_enabled": enabled,
+        "priorities": list(BOARD.get("priorities") or []) if enabled else [],
+        "deferred": list(BOARD.get("deferred") or []) if enabled else [],
+        "concurrency": CONCURRENCY,
+        "running_count": len(running(jobs.values())),
+        "current_sprint": serialize_sprint(current),
+        "sprints": [serialize_sprint(s) for s in sprints],
+        "items": items,
+    }
+    print(json.dumps(payload))
+    return payload
+
+
+OTHER_ISSUES_LIMIT = 200
+
+
+def other_issues(limit=OTHER_ISSUES_LIMIT):
+    """Up to `limit` open non-PR issues without LABELS['queue'], sorted by number descending."""
+    found = []
+    queue_label = LABELS["queue"]
+    for page_no in itertools.count(1):
+        page = api_json(f"issues?state=open&per_page=100&page={page_no}")
+        for i in page:
+            html_url = i.get("html_url") or ""
+            if "pull_request" in i or "/pull/" in html_url or re.search(r"/pulls/\d+$", html_url):
+                continue
+            labels = [lb["name"] for lb in (i.get("labels") or [])]
+            if queue_label in labels:
+                continue
+            found.append(i)
+            if len(found) >= limit:
+                break
+        if len(found) >= limit or len(page) < PAGE_SIZE:
+            break
+    found.sort(key=lambda i: i["number"], reverse=True)
+    return found
+
+
+def cmd_issues_other(as_json=True):
+    """List open non-PR repository issues that do not carry LABELS['queue']."""
+    issues = [
+        {
+            "number": i["number"],
+            "title": i.get("title") or "",
+            "url": i.get("html_url") or "",
+            "author": (i.get("user") or {}).get("login") or "",
+            "labels": [lb["name"] for lb in (i.get("labels") or [])],
+            "created_at": i.get("created_at"),
+            "updated_at": i.get("updated_at"),
+        }
+        for i in other_issues()
+    ]
+    payload = {"issues": issues}
+    if as_json:
+        print(json.dumps(payload))
+    else:
+        for i in issues:
+            print(f"{i['number']}\t{i['title']}")
+    return payload
+
+
+def cmd_enqueue(number, as_json=False):
+    """Add LABELS['queue'] to an open non-PR issue (idempotent)."""
+    num = int(number)
+    require(num > 0, f"invalid issue number: {number}")
+    issue = api_json(f"issues/{num}")
+    html_url = issue.get("html_url") or ""
+    require("pull_request" not in issue and "/pull/" not in html_url and not re.search(r"/pulls/\d+$", html_url),
+            f"#{num} is a pull request, not an issue")
+    require(issue.get("number") == num and f"/{repo()}/".lower() in html_url.lower(),
+            f"issue #{num} of {repo()} answered as {html_url}; it was probably transferred")
+    require(issue.get("state") == "open", f"issue #{num} is {issue.get('state') or 'not open'}, not open")
+    queue_label = LABELS["queue"]
+    existing = {lb["name"] for lb in (issue.get("labels") or [])}
+    already = queue_label in existing
+    if not already:
+        label(num, add=queue_label)
+    result = {
+        "issue": num,
+        "title": issue.get("title") or "",
+        "url": html_url,
+        "label": queue_label,
+        "already_queued": already,
+    }
+    if as_json:
+        print(json.dumps(result))
+    elif already:
+        print(f"#{num}: already labeled {queue_label}")
+    else:
+        print(f"#{num}: added {queue_label}")
+    return result
 
 
 # How long `job merge` keeps reading a commit that GitHub lists no checks for,
@@ -2644,6 +2833,8 @@ def main(argv):
     try:
         if cmd == "queue" and not args:
             cmd_queue()
+        elif cmd == "queue" and args == ["--json"]:
+            cmd_queue_json()
         elif cmd == "create" and len(args) == 1 and args[0].isdigit():
             cmd_create(args[0])
         elif cmd == "advance" and len(args) == 2:
@@ -2674,6 +2865,17 @@ def main(argv):
             cmd_pr(resolve(args[0]))
         elif cmd == "issue" and len(args) == 1:
             print(create_issue(args[0], sys.stdin.read())["number"])
+        elif cmd == "issues" and args in (["--other", "--json"], ["--json", "--other"]):
+            cmd_issues_other(as_json=True)
+        elif cmd == "issues" and args == ["--other"]:
+            cmd_issues_other(as_json=False)
+        elif cmd == "enqueue" and len(args) == 1 and args[0].isdigit():
+            cmd_enqueue(args[0])
+        elif cmd == "enqueue" and len(args) == 2 and "--json" in args:
+            num = next((a for a in args if a != "--json"), "")
+            if not num.isdigit():
+                die(f"bad arguments: {' '.join(argv)}\n\n{__doc__.strip()}")
+            cmd_enqueue(num, as_json=True)
         elif cmd == "answer" and len(args) == 1 and args[0].isdigit():
             body = sys.stdin.read()
             require(body.strip(), "the answer on stdin is empty")

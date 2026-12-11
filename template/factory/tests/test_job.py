@@ -4108,5 +4108,151 @@ class ApproveTest(JobFilesTest):
             self.assertNotIn("GET repos/o/r/pulls/10", self.gh.keys())
 
 
+class IssuesOtherAndEnqueueTest(JobFilesTest):
+    """`job issues --other --json` and `job enqueue <issue>`."""
+
+    def run_cmd(self, argv):
+        return UpdateTest.update(self, argv)
+
+    def test_issues_other_json_excludes_queue_label_and_prs_and_caps_200(self):
+        with self.subTest("filters PRs and queue label, sorts newest first, returns expected fields"):
+            def full_issue(n, author="alice", labels=(), created="2026-12-01T00:00:00Z",
+                           updated="2026-12-02T00:00:00Z", is_pr=False):
+                obj = {
+                    "number": n,
+                    "title": f"Issue {n}",
+                    "state": "open",
+                    "html_url": f"https://github.com/o/r/{'pull' if is_pr else 'issues'}/{n}",
+                    "user": {"login": author, "type": "User"},
+                    "labels": [{"name": lb} for lb in labels],
+                    "created_at": created,
+                    "updated_at": updated,
+                }
+                if is_pr:
+                    obj["pull_request"] = {}
+                return obj
+
+            self.gh.answers["GET repos/o/r/issues?state=open&per_page=100"] = [[
+                full_issue(10, labels=("factory",)),
+                full_issue(11, is_pr=True),
+                full_issue(12, author="bob", labels=("bug",),
+                           created="2026-12-01T10:00:00Z", updated="2026-12-02T11:00:00Z"),
+                full_issue(18, labels=("enhancement", "factory")),
+                full_issue(25, author="carol", labels=(),
+                           created="2026-12-03T08:00:00Z", updated="2026-12-04T09:00:00Z"),
+            ]]
+            code, out, err = self.run_cmd(["issues", "--other", "--json"])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out), {
+                "issues": [
+                    {
+                        "number": 25,
+                        "title": "Issue 25",
+                        "url": "https://github.com/o/r/issues/25",
+                        "author": "carol",
+                        "labels": [],
+                        "created_at": "2026-12-03T08:00:00Z",
+                        "updated_at": "2026-12-04T09:00:00Z",
+                    },
+                    {
+                        "number": 12,
+                        "title": "Issue 12",
+                        "url": "https://github.com/o/r/issues/12",
+                        "author": "bob",
+                        "labels": ["bug"],
+                        "created_at": "2026-12-01T10:00:00Z",
+                        "updated_at": "2026-12-02T11:00:00Z",
+                    },
+                ],
+            })
+
+        with self.subTest("caps at 200 across pages and stops fetching extra pages"):
+            self.gh.calls.clear()
+            replace(self, PAGE_SIZE=50)
+            # 300 items descending (as forge returns newest first): 250 qualifying issues + 50 PRs/queued
+            raw = []
+            for n in range(300, 0, -1):
+                if n % 6 == 0:
+                    raw.append({**issue(n, labels=()), "pull_request": {}, "html_url": f"https://github.com/o/r/pull/{n}"})
+                elif n % 6 == 1:
+                    raw.append(issue(n, labels=("factory",)))
+                else:
+                    raw.append({**issue(n, labels=("triage",)),
+                                "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z"})
+            # Only 200 qualifying items out of 300; add 50 more at the end to make 350 total across 7 pages.
+            for n in range(500, 450, -1):
+                raw.insert(0, {**issue(n, labels=()), "created_at": "2026-12-05T00:00:00Z",
+                               "updated_at": "2026-12-05T00:00:00Z"})
+            self.gh.answers["GET repos/o/r/issues?state=open&per_page=100"] = [raw]
+
+            code, out, err = self.run_cmd(["issues", "--other", "--json"])
+            self.assertEqual(code, 0, err)
+            data = json.loads(out)
+            self.assertEqual(len(data["issues"]), 200)
+            numbers = [i["number"] for i in data["issues"]]
+            self.assertEqual(numbers, sorted(numbers, reverse=True))
+            self.assertEqual(numbers[0], 500)
+            # Stopped before fetching all 7 pages (200 qualifying items found by page 6).
+            self.assertLess(len(self.gh.calls), 7)
+
+    def test_enqueue_adds_queue_label_idempotently_and_refuses_pr_or_closed(self):
+        with self.subTest("adds queue label to open non-PR issue"):
+            self.gh.calls.clear()
+            self.gh.answers["GET repos/o/r/issues/12"] = issue(12, labels=("bug",))
+            code, out, err = self.run_cmd(["enqueue", "12", "--json"])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out), {
+                "issue": 12, "title": "Issue 12", "url": f"{URL}12",
+                "label": "factory", "already_queued": False,
+            })
+            self.assertIn(["api", "repos/o/r/issues/12/labels", "-X", "POST", "-f", "labels[]=factory"],
+                          self.gh.calls)
+
+        with self.subTest("idempotent when queue label is already present"):
+            self.gh.calls.clear()
+            self.gh.answers["GET repos/o/r/issues/13"] = issue(13, labels=("factory", "bug"))
+            code, out, err = self.run_cmd(["enqueue", "13", "--json"])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out), {
+                "issue": 13, "title": "Issue 13", "url": f"{URL}13",
+                "label": "factory", "already_queued": True,
+            })
+            self.assertNotIn("POST repos/o/r/issues/13/labels", self.gh.keys())
+
+        with self.subTest("plain text confirmation without --json"):
+            self.gh.calls.clear()
+            self.gh.answers["GET repos/o/r/issues/14"] = issue(14, labels=())
+            code, out, err = self.run_cmd(["enqueue", "14"])
+            self.assertEqual(code, 0, err)
+            self.assertIn("#14", out)
+            self.assertIn("factory", out)
+
+        with self.subTest("refuses pull request"):
+            self.gh.calls.clear()
+            self.gh.answers["GET repos/o/r/issues/15"] = {
+                **issue(15, labels=()), "pull_request": {}, "html_url": "https://github.com/o/r/pull/15",
+            }
+            code, _, err = self.run_cmd(["enqueue", "15"])
+            self.assertNotEqual(code, 0)
+            self.assertIn("pull request", err.lower())
+            self.assertNotIn("POST repos/o/r/issues/15/labels", self.gh.keys())
+
+        with self.subTest("refuses closed issue"):
+            self.gh.calls.clear()
+            self.gh.answers["GET repos/o/r/issues/16"] = issue(16, state="closed", labels=())
+            code, _, err = self.run_cmd(["enqueue", "16"])
+            self.assertNotEqual(code, 0)
+            self.assertIn("closed, not open", err)
+            self.assertNotIn("POST repos/o/r/issues/16/labels", self.gh.keys())
+
+        with self.subTest("refuses missing issue"):
+            self.gh.calls.clear()
+            self.gh.answers["GET repos/o/r/issues/404"] = NOT_FOUND
+            code, _, err = self.run_cmd(["enqueue", "404"])
+            self.assertNotEqual(code, 0)
+            self.assertIn("404", err)
+            self.assertNotIn("POST repos/o/r/issues/404/labels", self.gh.keys())
+
+
 if __name__ == "__main__":
     unittest.main()
