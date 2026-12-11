@@ -13,14 +13,19 @@ import secrets
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 MAX_BODY = 256 * 1024  # 256 KiB
 DEFAULT_TIMEOUT = 60
+CACHE_TTL = 15.0
 
 JOB_ID_RE = re.compile(r"\d{3,}-[a-z0-9]+(?:-[a-z0-9]+)*")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
+ISSUE_NUM_RE = re.compile(r"\d+")
 JOB_ACTION_RE = re.compile(r"/api/jobs/([^/]+)/(feedback|reject|answer|approve)")
+BACKLOG_BOARD_RE = re.compile(r"/api/backlog/([^/]+)/board")
+ISSUE_ENQUEUE_RE = re.compile(r"/api/issues/([^/]+)/enqueue")
 
 
 class APIError(Exception):
@@ -57,6 +62,10 @@ def _classify_job_error(msg):
         or "no feedback on stdin" in low
         or "no reason on stdin" in low
         or "answer on stdin is empty" in low
+        or "isn't one of " in low
+        or "no sprint " in low
+        or "unknown option in:" in low
+        or "invalid issue number" in low
     ):
         return 400
     if (
@@ -70,25 +79,90 @@ def _classify_job_error(msg):
         or "not mergeable" in low
         or "conflict" in low
         or "isn't merged" in low
+        or "the board is off" in low
+        or "no current sprint" in low
+        or "is a pull request, not an issue" in low
+        or "was probably transferred" in low
     ):
         return 409
     return 502
 
 
+def _wants_refresh(query):
+    return any(v in ("1", "true") for v in (query.get("refresh") or []))
+
+
+def _parse_issue_number(raw):
+    if not ISSUE_NUM_RE.fullmatch(raw):
+        raise APIError(400, "invalid issue number")
+    num = int(raw)
+    if num <= 0:
+        raise APIError(400, "invalid issue number")
+    return num
+
+
+def _parse_json_object_stdout(res, label):
+    try:
+        parsed = json.loads(res.stdout)
+    except ValueError:
+        raise APIError(502, f"invalid JSON from job {label}")
+    if not isinstance(parsed, dict):
+        raise APIError(502, f"unexpected JSON payload from job {label}")
+    return parsed
+
+
+def _parse_board_field(body, key):
+    if key not in body:
+        return None
+    val = body[key]
+    if val is None:
+        return "none"
+    if not isinstance(val, str):
+        raise APIError(400, f"{key} must be a string or null")
+    cleaned = val.strip()
+    if any(ch in cleaned for ch in ("\x00", "\r", "\n")):
+        raise APIError(400, f"{key} contains invalid control characters")
+    return cleaned if cleaned else "none"
+
+
 class LocalAPI:
     """HTTP API handlers for `store local` with CSRF, Origin, and size guards."""
 
-    def __init__(self, factory_dir, csrf_token=None, runner=None):
+    def __init__(self, factory_dir, csrf_token=None, runner=None, clock=None):
         self.factory_dir = Path(factory_dir).resolve()
         self.csrf_token = csrf_token or secrets.token_hex(32)
         self.runner = runner or subprocess.run
+        self.clock = clock or time.monotonic
         self._cache_lock = threading.Lock()
         self._caches = {}
+        self._cache_epoch = 0
+        self._cache_gen = {}
 
-    def invalidate_caches(self):
-        """Clear any cached read responses after a state-changing action."""
+    def invalidate_caches(self, *keys):
+        """Clear cached read responses (all keys when none specified) after a state-changing action."""
         with self._cache_lock:
-            self._caches.clear()
+            if not keys:
+                self._caches.clear()
+                self._cache_epoch += 1
+            else:
+                for key in keys:
+                    self._caches.pop(key, None)
+                    self._cache_gen[key] = self._cache_gen.get(key, 0) + 1
+
+    def _cached_get(self, key, refresh, loader):
+        with self._cache_lock:
+            if not refresh:
+                now = self.clock()
+                entry = self._caches.get(key)
+                if entry is not None and entry[0] > now:
+                    return entry[1]
+            token = (self._cache_epoch, self._cache_gen.get(key, 0))
+        data = loader()
+        expires = self.clock() + CACHE_TTL
+        with self._cache_lock:
+            if (self._cache_epoch, self._cache_gen.get(key, 0)) == token:
+                self._caches[key] = (expires, data)
+        return data
 
     def run_job(self, args, stdin_text=None, timeout=DEFAULT_TIMEOUT):
         """Invoke `factory/bin/job` in a subprocess (or via the injected runner)."""
@@ -300,12 +374,85 @@ class LocalAPI:
             return 200, {"ok": True, **parsed}
         return 200, {"ok": True, "id": job_id, "output": out}
 
+    def _handle_backlog_get(self, refresh):
+        def load():
+            res = self._exec_job(["queue", "--json"])
+            parsed = _parse_json_object_stdout(res, "queue")
+            return {"ok": True, **parsed}
+
+        return self._cached_get("backlog", refresh, load)
+
+    def _handle_other_issues_get(self, refresh):
+        def load():
+            res = self._exec_job(["issues", "--other", "--json"])
+            parsed = _parse_json_object_stdout(res, "issues")
+            return {"ok": True, **parsed}
+
+        return self._cached_get("other_issues", refresh, load)
+
+    def _handle_backlog_board(self, issue_raw, body):
+        issue = _parse_issue_number(issue_raw)
+        priority = _parse_board_field(body, "priority")
+        sprint = _parse_board_field(body, "sprint")
+        if priority is None and sprint is None:
+            raise APIError(400, "at least one of priority or sprint is required")
+        args = ["board", "set", str(issue)]
+        if priority is not None:
+            args.extend(["--priority", priority])
+        if sprint is not None:
+            args.extend(["--sprint", sprint])
+        res = self._exec_job(args)
+        self.invalidate_caches("backlog")
+        return 200, {"ok": True, "issue": issue, "output": res.stdout.strip()}
+
+    def _handle_backlog_roll(self):
+        res = self._exec_job(["board", "roll"])
+        self.invalidate_caches("backlog")
+        return 200, {"ok": True, "output": res.stdout.strip()}
+
+    def _handle_create_issue(self, body):
+        title = self._require_nonempty_str(body, "title")
+        if any(ch in title for ch in ("\x00", "\r", "\n")):
+            raise APIError(400, "title must be a single-line string")
+        raw_body = body.get("body")
+        if raw_body is None:
+            issue_body = ""
+        elif isinstance(raw_body, str):
+            issue_body = raw_body
+        else:
+            raise APIError(400, "body must be a string")
+        res = self._exec_job(["issue", title], stdin_text=issue_body)
+        out = res.stdout.strip()
+        if not ISSUE_NUM_RE.fullmatch(out) or int(out) <= 0:
+            raise APIError(502, f"unexpected output from job issue: {out!r}")
+        self.invalidate_caches("backlog")
+        return 201, {"ok": True, "number": int(out)}
+
+    def _handle_enqueue_issue(self, issue_raw):
+        issue = _parse_issue_number(issue_raw)
+        res = self._exec_job(["enqueue", str(issue), "--json"])
+        self.invalidate_caches("backlog", "other_issues")
+        out = res.stdout.strip()
+        try:
+            parsed = json.loads(out)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            return 200, {"ok": True, **parsed}
+        return 200, {"ok": True, "issue": issue, "output": out}
+
     def handle_get(self, handler, path, query):
         if not path.startswith("/api/"):
             return False
         try:
             if path == "/api/capabilities":
                 _send_json(handler, 200, self._capabilities())
+                return True
+            if path == "/api/backlog":
+                _send_json(handler, 200, self._handle_backlog_get(_wants_refresh(query)))
+                return True
+            if path == "/api/issues/other":
+                _send_json(handler, 200, self._handle_other_issues_get(_wants_refresh(query)))
                 return True
             raise APIError(404, "not found")
         except APIError as e:
@@ -318,20 +465,33 @@ class LocalAPI:
         try:
             self._check_post_security(handler)
             match = JOB_ACTION_RE.fullmatch(path)
-            if not match:
-                raise APIError(404, "not found")
-            job_id, action = match.groups()
-            body = self._read_json_body(handler)
-            if not JOB_ID_RE.fullmatch(job_id):
-                raise APIError(400, "invalid job id")
-            if action == "feedback":
-                status, payload = self._handle_feedback(job_id, body)
-            elif action == "reject":
-                status, payload = self._handle_reject(job_id, body)
-            elif action == "answer":
-                status, payload = self._handle_answer(job_id, body)
-            elif action == "approve":
-                status, payload = self._handle_approve(job_id, body)
+            if match:
+                job_id, action = match.groups()
+                body = self._read_json_body(handler)
+                if not JOB_ID_RE.fullmatch(job_id):
+                    raise APIError(400, "invalid job id")
+                if action == "feedback":
+                    status, payload = self._handle_feedback(job_id, body)
+                elif action == "reject":
+                    status, payload = self._handle_reject(job_id, body)
+                elif action == "answer":
+                    status, payload = self._handle_answer(job_id, body)
+                elif action == "approve":
+                    status, payload = self._handle_approve(job_id, body)
+                else:
+                    raise APIError(404, "not found")
+            elif (board_match := BACKLOG_BOARD_RE.fullmatch(path)):
+                body = self._read_json_body(handler)
+                status, payload = self._handle_backlog_board(board_match.group(1), body)
+            elif path == "/api/backlog/roll":
+                self._read_json_body(handler)
+                status, payload = self._handle_backlog_roll()
+            elif path == "/api/issues":
+                body = self._read_json_body(handler)
+                status, payload = self._handle_create_issue(body)
+            elif (enqueue_match := ISSUE_ENQUEUE_RE.fullmatch(path)):
+                self._read_json_body(handler)
+                status, payload = self._handle_enqueue_issue(enqueue_match.group(1))
             else:
                 raise APIError(404, "not found")
             _send_json(handler, status, payload)

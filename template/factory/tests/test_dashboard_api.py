@@ -111,7 +111,13 @@ class LocalAPITest(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
 
         self.token = "a" * 64
-        self.api = dashboard_api.LocalAPI(self.factory, csrf_token=self.token, runner=stub_runner)
+        self.now = [100.0]
+        self.api = dashboard_api.LocalAPI(
+            self.factory,
+            csrf_token=self.token,
+            runner=stub_runner,
+            clock=lambda: self.now[0],
+        )
         self.server = store.listen(0, self.factory, api=self.api)
         self.port = self.server.server_port
         self.host = f"127.0.0.1:{self.port}"
@@ -501,6 +507,12 @@ class LocalAPITest(unittest.TestCase):
         status, _, _ = self.request("GET", "/api/capabilities", port=ro_port)
         self.assertEqual(status, 404)
 
+        # GET /api/backlog and /api/issues/other -> 404
+        status, _, _ = self.request("GET", "/api/backlog", port=ro_port)
+        self.assertEqual(status, 404)
+        status, _, _ = self.request("GET", "/api/issues/other", port=ro_port)
+        self.assertEqual(status, 404)
+
         # POST /api/* -> 405 (or 404)
         status, _, _ = self.request(
             "POST",
@@ -521,6 +533,390 @@ class LocalAPITest(unittest.TestCase):
             port=ro_port,
         )
         self.assertEqual(status, 403)
+
+    def _prime_backlog_and_other_caches(self):
+        backlog_payload = {
+            "board_enabled": True,
+            "priorities": ["P0", "P1", "P2"],
+            "deferred": ["P3"],
+            "concurrency": 3,
+            "running_count": 1,
+            "current_sprint": {"id": "s1", "title": "Sprint 1", "start": "2026-12-01", "end": "2026-12-15"},
+            "sprints": [{"id": "s1", "title": "Sprint 1", "start": "2026-12-01", "end": "2026-12-15"}],
+            "items": [{"issue": 12, "title": "Fix bug", "priority": "P1", "sprint_id": "s1", "sprint_title": "Sprint 1"}],
+        }
+        other_payload = {
+            "issues": [
+                {
+                    "number": 50,
+                    "title": "Need feature",
+                    "url": "https://github.com/o/r/issues/50",
+                    "author": "alice",
+                    "labels": ["enhancement"],
+                    "created_at": "2026-12-01T00:00:00Z",
+                    "updated_at": "2026-12-02T00:00:00Z",
+                }
+            ]
+        }
+        self.next_result = subprocess.CompletedProcess([], 0, stdout=json.dumps(backlog_payload) + "\n", stderr="")
+        st1, _, d1 = self.request("GET", "/api/backlog")
+        self.assertEqual(st1, 200)
+        self.next_result = subprocess.CompletedProcess([], 0, stdout=json.dumps(other_payload) + "\n", stderr="")
+        st2, _, d2 = self.request("GET", "/api/issues/other")
+        self.assertEqual(st2, 200)
+        return json.loads(d1.decode("utf-8")), json.loads(d2.decode("utf-8"))
+
+    def test_backlog_get_and_ttl_cache(self):
+        backlog_payload = {
+            "board_enabled": True,
+            "priorities": ["P0", "P1"],
+            "deferred": [],
+            "concurrency": 2,
+            "running_count": 0,
+            "current_sprint": None,
+            "sprints": [],
+            "items": [{"issue": 7, "title": "Queued item"}],
+        }
+        self.next_result = subprocess.CompletedProcess([], 0, stdout=json.dumps(backlog_payload) + "\n", stderr="")
+        status, headers, data = self.request("GET", "/api/backlog")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        body = json.loads(data.decode("utf-8"))
+        self.assertEqual(body["ok"], True)
+        self.assertEqual(body["items"], backlog_payload["items"])
+        self.assertEqual(body["board_enabled"], True)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][0], [sys.executable, str(self.factory / "bin" / "job"), "queue", "--json"])
+
+        # Within 15s TTL -> cached, no runner call (including ?refresh=0)
+        self.now[0] += 14.9
+        status, _, data = self.request("GET", "/api/backlog")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data.decode("utf-8"))["items"], backlog_payload["items"])
+        status, _, _ = self.request("GET", "/api/backlog?refresh=0")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.calls), 1)
+
+        # ?refresh=1 bypasses cache
+        updated_payload = {**backlog_payload, "items": [{"issue": 8, "title": "Fresh item"}]}
+        self.next_result = subprocess.CompletedProcess([], 0, stdout=json.dumps(updated_payload) + "\n", stderr="")
+        status, _, data = self.request("GET", "/api/backlog?refresh=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data.decode("utf-8"))["items"], updated_payload["items"])
+        self.assertEqual(len(self.calls), 2)
+
+        # At 15.0s elapsed -> TTL expired, re-invokes runner
+        self.now[0] += 15.0
+        refreshed_payload = {**backlog_payload, "items": [{"issue": 9, "title": "Expired refresh"}]}
+        self.next_result = subprocess.CompletedProcess([], 0, stdout=json.dumps(refreshed_payload) + "\n", stderr="")
+        status, _, data = self.request("GET", "/api/backlog")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data.decode("utf-8"))["items"], refreshed_payload["items"])
+        self.assertEqual(len(self.calls), 3)
+
+        # Invalid JSON from job queue -> 502 and not cached
+        self.next_result = subprocess.CompletedProcess([], 0, stdout="not json\n", stderr="")
+        status, _, data = self.request("GET", "/api/backlog?refresh=1")
+        self.assertEqual(status, 502)
+        self.assertEqual(json.loads(data.decode("utf-8"))["ok"], False)
+        self.assertEqual(len(self.calls), 4)
+
+    def test_issues_other_get_and_ttl_cache(self):
+        other_payload = {"issues": [{"number": 55, "title": "Other issue", "labels": []}]}
+        self.next_result = subprocess.CompletedProcess([], 0, stdout=json.dumps(other_payload) + "\n", stderr="")
+        status, headers, data = self.request("GET", "/api/issues/other")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        body = json.loads(data.decode("utf-8"))
+        self.assertEqual(body["ok"], True)
+        self.assertEqual(body["issues"], other_payload["issues"])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(
+            self.calls[0][0],
+            [sys.executable, str(self.factory / "bin" / "job"), "issues", "--other", "--json"],
+        )
+
+        # Cached within TTL
+        self.now[0] += 10.0
+        status, _, data = self.request("GET", "/api/issues/other")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.calls), 1)
+
+        # ?refresh=1 bypasses cache
+        updated = {"issues": [{"number": 56, "title": "Newer issue", "labels": []}]}
+        self.next_result = subprocess.CompletedProcess([], 0, stdout=json.dumps(updated) + "\n", stderr="")
+        status, _, data = self.request("GET", "/api/issues/other?refresh=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data.decode("utf-8"))["issues"], updated["issues"])
+        self.assertEqual(len(self.calls), 2)
+
+        # Expired after 15s
+        self.now[0] += 15.0
+        self.next_result = subprocess.CompletedProcess([], 0, stdout=json.dumps(other_payload) + "\n", stderr="")
+        status, _, _ = self.request("GET", "/api/issues/other")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.calls), 3)
+
+    def test_backlog_board_set_and_invalidation(self):
+        self._prime_backlog_and_other_caches()
+        self.calls.clear()
+
+        self.next_result = subprocess.CompletedProcess([], 0, stdout="#42: priority P0, sprint Sprint 1\n", stderr="")
+        status, _, body, _ = self.post_json("/api/backlog/42/board", {"priority": "P0", "sprint": "Sprint 1"})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["ok"], True)
+        self.assertEqual(body["issue"], 42)
+        self.assertEqual(
+            self.calls[0][0],
+            [sys.executable, str(self.factory / "bin" / "job"), "board", "set", "42", "--priority", "P0", "--sprint", "Sprint 1"],
+        )
+
+        # Backlog cache invalidated, other_issues cache preserved
+        self.next_result = subprocess.CompletedProcess([], 0, stdout=json.dumps({"items": []}) + "\n", stderr="")
+        st_b, _, _ = self.request("GET", "/api/backlog")
+        st_o, _, _ = self.request("GET", "/api/issues/other")
+        self.assertEqual(st_b, 200)
+        self.assertEqual(st_o, 200)
+        self.assertEqual(len(self.calls), 2)  # board set + backlog refresh (other was cached)
+
+        # Null and empty string map to "none"
+        self.calls.clear()
+        for payload, expected_tail in (
+            ({"priority": None}, ["--priority", "none"]),
+            ({"priority": ""}, ["--priority", "none"]),
+            ({"priority": "none"}, ["--priority", "none"]),
+            ({"sprint": None}, ["--sprint", "none"]),
+            ({"sprint": "  "}, ["--sprint", "none"]),
+            ({"sprint": "current"}, ["--sprint", "current"]),
+        ):
+            status, _, body, _ = self.post_json("/api/backlog/42/board", payload)
+            self.assertEqual(status, 200, payload)
+            self.assertEqual(body["ok"], True)
+            self.assertEqual(
+                self.calls[-1][0],
+                [sys.executable, str(self.factory / "bin" / "job"), "board", "set", "42", *expected_tail],
+            )
+
+    def test_backlog_board_set_validation_and_errors(self):
+        for bad_path in (
+            "/api/backlog/abc/board",
+            "/api/backlog/0/board",
+            "/api/backlog/-5/board",
+            "/api/backlog/../board",
+        ):
+            status, _, body, _ = self.post_json(bad_path, {"priority": "P0"})
+            self.assertEqual(status, 400, bad_path)
+            self.assertEqual(body["ok"], False)
+
+        for bad_body in (
+            {},
+            {"unrelated": "value"},
+            {"priority": 123},
+            {"priority": True},
+            {"priority": ["P0"]},
+            {"sprint": 42},
+            {"sprint": {"id": "s1"}},
+            {"priority": "P0\nbad"},
+            {"sprint": "Sprint\x001"},
+        ):
+            status, _, body, _ = self.post_json("/api/backlog/42/board", bad_body)
+            self.assertEqual(status, 400, bad_body)
+            self.assertEqual(body["ok"], False)
+
+        self.assertEqual(self.calls, [])
+
+        # Error mapping from job board set
+        for stderr, expected in (
+            ("job: the board is off: set `board.enabled` in factory/config.json\n", 409),
+            ("job: priority 'P9' isn't one of P0, P1, P2 or 'none' (board.priorities)\n", 400),
+            ("job: no sprint 'Nope': the sprints are Sprint 1\n", 400),
+        ):
+            self.next_result = subprocess.CompletedProcess([], 1, stdout="", stderr=stderr)
+            status, _, body, _ = self.post_json("/api/backlog/42/board", {"priority": "P9"})
+            self.assertEqual(status, expected, stderr)
+            self.assertEqual(body["ok"], False)
+
+    def test_backlog_roll_and_invalidation(self):
+        self._prime_backlog_and_other_caches()
+        self.calls.clear()
+
+        self.next_result = subprocess.CompletedProcess([], 0, stdout="#12: moved to Sprint 2\n", stderr="")
+        status, _, body, _ = self.post_json("/api/backlog/roll", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"ok": True, "output": "#12: moved to Sprint 2"})
+        self.assertEqual(self.calls[0][0], [sys.executable, str(self.factory / "bin" / "job"), "board", "roll"])
+
+        # Backlog invalidated, other_issues preserved
+        self.next_result = subprocess.CompletedProcess([], 0, stdout=json.dumps({"items": []}) + "\n", stderr="")
+        self.request("GET", "/api/backlog")
+        self.request("GET", "/api/issues/other")
+        self.assertEqual(len(self.calls), 2)
+
+        # No current sprint -> 409
+        self.next_result = subprocess.CompletedProcess(
+            [], 1, stdout="", stderr="job: there is no current sprint to roll into; add one to the board\n"
+        )
+        status, _, body, _ = self.post_json("/api/backlog/roll", {})
+        self.assertEqual(status, 409)
+        self.assertEqual(body["ok"], False)
+
+    def test_create_issue_returns_201_and_invalidates_backlog(self):
+        self._prime_backlog_and_other_caches()
+        self.calls.clear()
+
+        self.next_result = subprocess.CompletedProcess([], 0, stdout="77\n", stderr="")
+        status, headers, body, _ = self.post_json(
+            "/api/issues",
+            {"title": "  Add dark mode  ", "body": "Support dark theme."},
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        self.assertEqual(body, {"ok": True, "number": 77})
+        cmd, kwargs = self.calls[0]
+        self.assertEqual(cmd, [sys.executable, str(self.factory / "bin" / "job"), "issue", "Add dark mode"])
+        self.assertEqual(kwargs["input"], "Support dark theme.")
+
+        # Omitted body defaults to ""
+        self.next_result = subprocess.CompletedProcess([], 0, stdout="78\n", stderr="")
+        status, _, body, _ = self.post_json("/api/issues", {"title": "Minimal issue"})
+        self.assertEqual(status, 201)
+        self.assertEqual(body, {"ok": True, "number": 78})
+        self.assertEqual(self.calls[1][1]["input"], "")
+
+        # Backlog invalidated, other_issues preserved
+        self.next_result = subprocess.CompletedProcess([], 0, stdout=json.dumps({"items": []}) + "\n", stderr="")
+        self.request("GET", "/api/backlog")
+        self.request("GET", "/api/issues/other")
+        self.assertEqual(len(self.calls), 3)
+
+        # Validation failures (runner not invoked)
+        self.calls.clear()
+        for bad in (
+            {},
+            {"title": ""},
+            {"title": "   \n "},
+            {"title": 123},
+            {"title": None},
+            {"title": "Bad\x00title"},
+            {"title": "Valid", "body": 123},
+            {"title": "Valid", "body": ["x"]},
+        ):
+            status, _, body, _ = self.post_json("/api/issues", bad)
+            self.assertEqual(status, 400, bad)
+            self.assertEqual(body["ok"], False)
+        self.assertEqual(self.calls, [])
+
+        # Non-integer output from `job issue` -> 502
+        self.next_result = subprocess.CompletedProcess([], 0, stdout="oops\n", stderr="")
+        status, _, body, _ = self.post_json("/api/issues", {"title": "Broken CLI output"})
+        self.assertEqual(status, 502)
+        self.assertEqual(body["ok"], False)
+
+    def test_enqueue_issue_invalidates_both_caches_and_validates(self):
+        self._prime_backlog_and_other_caches()
+        self.calls.clear()
+
+        enqueue_out = {
+            "issue": 50,
+            "title": "Need feature",
+            "url": "https://github.com/o/r/issues/50",
+            "label": "factory",
+            "already_queued": False,
+        }
+        self.next_result = subprocess.CompletedProcess([], 0, stdout=json.dumps(enqueue_out) + "\n", stderr="")
+        status, _, body, _ = self.post_json("/api/issues/50/enqueue", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"ok": True, **enqueue_out})
+        self.assertEqual(
+            self.calls[0][0],
+            [sys.executable, str(self.factory / "bin" / "job"), "enqueue", "50", "--json"],
+        )
+
+        # Both backlog and other_issues caches invalidated
+        self.next_result = subprocess.CompletedProcess([], 0, stdout=json.dumps({"items": []}) + "\n", stderr="")
+        self.request("GET", "/api/backlog")
+        self.next_result = subprocess.CompletedProcess([], 0, stdout=json.dumps({"issues": []}) + "\n", stderr="")
+        self.request("GET", "/api/issues/other")
+        self.assertEqual(len(self.calls), 3)
+
+        # Validation failures
+        self.calls.clear()
+        for bad_path in (
+            "/api/issues/abc/enqueue",
+            "/api/issues/0/enqueue",
+            "/api/issues/-2/enqueue",
+            "/api/issues/../enqueue",
+        ):
+            status, _, body, _ = self.post_json(bad_path, {})
+            self.assertEqual(status, 400, bad_path)
+            self.assertEqual(body["ok"], False)
+        self.assertEqual(self.calls, [])
+
+        # Error mapping from job enqueue
+        for stderr, expected in (
+            ("job: #50 is a pull request, not an issue\n", 409),
+            ("job: issue #50 is closed, not open\n", 409),
+            ("job: `gh api repos/o/r/issues/999` failed: HTTP 404 Not Found\n", 404),
+        ):
+            self.next_result = subprocess.CompletedProcess([], 1, stdout="", stderr=stderr)
+            status, _, body, _ = self.post_json("/api/issues/50/enqueue", {})
+            self.assertEqual(status, expected, stderr)
+            self.assertEqual(body["ok"], False)
+
+    def test_job_mutation_clears_backlog_and_other_caches(self):
+        self._prime_backlog_and_other_caches()
+        self.calls.clear()
+
+        status, _, body, _ = self.post_json("/api/jobs/001-a/feedback", {"text": "Rework"})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["ok"], True)
+
+        self.next_result = subprocess.CompletedProcess([], 0, stdout=json.dumps({"items": []}) + "\n", stderr="")
+        self.request("GET", "/api/backlog")
+        self.next_result = subprocess.CompletedProcess([], 0, stdout=json.dumps({"issues": []}) + "\n", stderr="")
+        self.request("GET", "/api/issues/other")
+        self.assertEqual(len(self.calls), 3)
+
+    def test_new_post_routes_enforce_csrf_security(self):
+        for path, payload in (
+            ("/api/backlog/42/board", {"priority": "P0"}),
+            ("/api/backlog/roll", {}),
+            ("/api/issues", {"title": "Test"}),
+            ("/api/issues/50/enqueue", {}),
+        ):
+            status, _, body, _ = self.post_json(path, payload, headers={"X-Factory-Token": None})
+            self.assertEqual(status, 403, path)
+            self.assertEqual(body["ok"], False)
+        self.assertEqual(self.calls, [])
+
+    def test_in_flight_cache_read_does_not_overwrite_invalidation(self):
+        entered = threading.Event()
+        release = threading.Event()
+        results = []
+
+        def slow_runner(cmd, **kwargs):
+            self.calls.append((cmd, kwargs))
+            if len(self.calls) == 1:
+                entered.set()
+                release.wait(timeout=2)
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"items": [{"issue": 1}]}) + "\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"items": [{"issue": 2}]}) + "\n", stderr="")
+
+        self.api.runner = slow_runner
+        t = threading.Thread(target=lambda: results.append(self.request("GET", "/api/backlog")))
+        t.start()
+        self.assertTrue(entered.wait(timeout=2))
+        self.api.invalidate_caches("backlog")
+        release.set()
+        t.join(timeout=2)
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0][0], 200)
+        # Because invalidation happened mid-flight, stale result #1 was not cached
+        status, _, data = self.request("GET", "/api/backlog")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data.decode("utf-8"))["items"], [{"issue": 2}])
+        self.assertEqual(len(self.calls), 2)
 
 
 if __name__ == "__main__":
