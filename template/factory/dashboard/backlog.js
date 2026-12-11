@@ -1081,10 +1081,16 @@ export function renderBacklogView(container, state, handlers) {
   const shell = ensureBacklogShell(container, handlers, triggerRender);
   const subTab = state.backlogSubTab === 'other' ? 'other' : 'queue';
 
-  // Lazy load on first entry (never on 5s background pipeline poll)
+  // Lazy load on first entry (never on 5s background pipeline poll).
+  // `onLoadBacklog`/`onLoadOtherIssues` synchronously update store state and
+  // re-enter `renderBacklogView`; bail out of the stale outer render if so.
   if (state.capabilities?.writable) {
     if (subTab === 'queue' && state.backlog === null && !state.backlogLoading && !state.backlogError) {
       handlers.onLoadBacklog(false);
+      const latest = typeof handlers.getState === 'function' ? handlers.getState() : state;
+      if (latest !== state || latest.backlogLoading) {
+        return;
+      }
     } else if (
       subTab === 'other' &&
       state.otherIssues === null &&
@@ -1092,6 +1098,10 @@ export function renderBacklogView(container, state, handlers) {
       !state.otherIssuesError
     ) {
       handlers.onLoadOtherIssues(false);
+      const latest = typeof handlers.getState === 'function' ? handlers.getState() : state;
+      if (latest !== state || latest.otherIssuesLoading) {
+        return;
+      }
     }
   }
 
