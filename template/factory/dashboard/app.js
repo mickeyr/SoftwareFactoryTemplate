@@ -1,6 +1,7 @@
 import {
   aggregateCosts,
   fetchCapabilities,
+  fetchIntakeCount,
   fetchJobs,
   fetchLive,
   fetchRoundVerdicts,
@@ -13,11 +14,12 @@ import {
   LIVE_STAGES,
   TERMINAL_STAGES,
   WAITING_STAGES,
+  isUrgentWaiting,
   renderEscalationBand,
   renderHistoryView,
   renderPipelineView,
 } from './pipeline.js';
-import { initColorSchemeSync, store, toggleColorScheme } from './state.js';
+import { initColorSchemeSync, pruneAnsweredJobs, store, toggleColorScheme } from './state.js';
 
 const POLL_MS = 5000;
 
@@ -49,7 +51,7 @@ export function announce(message, urgency = 'polite') {
 function updateRail(state) {
   const jobs = state.jobs || [];
   const active = jobs.filter((j) => KNOWN_STAGES.has(j.stage) && !TERMINAL_STAGES.has(j.stage));
-  const waiting = active.filter((j) => WAITING_STAGES.has(j.stage));
+  const waiting = active.filter((j) => isUrgentWaiting(j, state));
   const running = active.filter((j) => LIVE_STAGES.has(j.stage));
   const terminal = jobs.filter((j) => TERMINAL_STAGES.has(j.stage));
 
@@ -95,11 +97,20 @@ function updateRail(state) {
   }
 
   // Concurrency slot gauge
+  const slotGauge = document.getElementById('slot-gauge');
   const slotValue = document.getElementById('slot-gauge-value');
   const slotBars = document.getElementById('slot-bars');
   const limit = Number(state.capabilities?.concurrency);
   const hasLimit = Number.isInteger(limit) && limit > 0;
 
+  if (slotGauge) {
+    slotGauge.setAttribute(
+      'aria-label',
+      hasLimit
+        ? `Concurrency slots: ${running.length} of ${limit} in use`
+        : `Concurrency slots: ${running.length} active`
+    );
+  }
   if (slotValue) {
     slotValue.textContent = hasLimit ? `${running.length} / ${limit}` : `${running.length} active`;
   }
@@ -276,26 +287,55 @@ async function fetchActiveRoundVerdicts(jobs) {
   return out;
 }
 
-async function pollOnce() {
+async function fetchIntakeCounts(jobs, prevCounts) {
+  const out = {};
+  const needsInfo = jobs.filter((j) => j.stage === 'needs-info');
+  await Promise.all(
+    needsInfo.map(async (job) => {
+      const count = await fetchIntakeCount(job.id);
+      if (Number.isInteger(count) && count >= 0) {
+        out[job.id] = count;
+      } else if (prevCounts && Number.isInteger(prevCounts[job.id])) {
+        out[job.id] = prevCounts[job.id];
+      }
+    })
+  );
+  return out;
+}
+
+async function pollOnce({ refreshCapabilities = false } = {}) {
   if (inflightPoll) {
     pendingRefresh = true;
     return inflightPoll;
   }
   inflightPoll = (async () => {
     try {
-      const [live, jobs] = await Promise.all([fetchLive(), fetchJobs()]);
-      const [escalationSummaries, roundVerdicts] = await Promise.all([
+      const prevState = store.getState();
+      const shouldRefreshCaps = refreshCapabilities && Boolean(prevState.capabilities?.writable);
+      const [live, jobs, freshCaps] = await Promise.all([
+        fetchLive(),
+        fetchJobs(),
+        shouldRefreshCaps ? fetchCapabilities() : Promise.resolve(null),
+      ]);
+      const [escalationSummaries, roundVerdicts, intakeCounts] = await Promise.all([
         fetchEscalationSummaries(jobs),
         fetchActiveRoundVerdicts(jobs),
+        fetchIntakeCounts(jobs, prevState.intakeCounts),
       ]);
-      store.setState({
+      pruneAnsweredJobs(jobs, intakeCounts);
+      const patch = {
         live,
         jobs,
         escalationSummaries,
         roundVerdicts,
+        intakeCounts,
         pollError: null,
         lastGoodPoll: new Date().toLocaleTimeString(),
-      });
+      };
+      if (freshCaps) {
+        patch.capabilities = freshCaps;
+      }
+      store.setState(patch);
     } catch (err) {
       store.setState({
         pollError: err instanceof Error ? err.message : String(err),
@@ -312,7 +352,7 @@ async function pollOnce() {
 }
 
 export function refreshNow() {
-  return pollOnce();
+  return pollOnce({ refreshCapabilities: true });
 }
 
 function scheduleNextPoll() {

@@ -1,5 +1,6 @@
 export const JOB_ID_RE = /^\d{3,}-[a-z0-9]+(?:-[a-z0-9]+)*$/;
 export const PROOF_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*\.(?:png|jpe?g|gif|webm|mp4)$/i;
+export const INTAKE_FILE_RE = /^intake(?:-\d+)?\.md$/;
 const VIDEO_EXT_RE = /\.(?:webm|mp4)$/i;
 
 const FILE_ORDER = [
@@ -22,6 +23,15 @@ const ROUND_ORDER = [
 ];
 
 const roundCache = new Map();
+let cachedCsrfToken = null;
+
+export function setCsrfToken(token) {
+  cachedCsrfToken = typeof token === 'string' && token ? token : null;
+}
+
+export function getCsrfToken() {
+  return cachedCsrfToken;
+}
 
 export function safeExternalUrl(raw) {
   if (typeof raw !== 'string') return null;
@@ -107,13 +117,82 @@ export function parseDirListing(htmlText) {
 export async function fetchCapabilities() {
   try {
     const res = await fetch('api/capabilities', { cache: 'no-store' });
-    if (res.status === 404) return { writable: false };
-    if (!res.ok) return { writable: false };
+    if (res.status === 404 || !res.ok) {
+      setCsrfToken(null);
+      return { writable: false };
+    }
     const data = await res.json();
-    if (!data || typeof data !== 'object') return { writable: false };
-    return { writable: Boolean(data.writable), ...data };
+    if (!data || typeof data !== 'object') {
+      setCsrfToken(null);
+      return { writable: false };
+    }
+    const caps = { writable: Boolean(data.writable), ...data };
+    setCsrfToken(caps.writable ? caps.csrf_token : null);
+    return caps;
   } catch {
+    setCsrfToken(null);
     return { writable: false };
+  }
+}
+
+export async function postApi(path, body = {}, options = {}) {
+  const token = options.token ?? cachedCsrfToken;
+  if (!token) {
+    const err = new Error('Local API write token is unavailable. Reload from store local.');
+    err.status = 403;
+    throw err;
+  }
+
+  const url = String(path || '').replace(/^\/+/, '');
+  const res = await fetch(url, {
+    method: 'POST',
+    cache: 'no-store',
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Factory-Token': token,
+    },
+    body: JSON.stringify(body ?? {}),
+  });
+
+  const rawText = await res.text();
+  let data = null;
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      data = null;
+    }
+  }
+
+  if (!res.ok || (data && data.ok === false)) {
+    const msg =
+      (data && typeof data.error === 'string' && data.error.trim()) ||
+      rawText.trim() ||
+      `Request failed (HTTP ${res.status})`;
+    const err = new Error(msg);
+    err.status = res.status;
+    err.payload = data;
+    throw err;
+  }
+
+  return data && typeof data === 'object' ? data : { ok: true };
+}
+
+export function countIntakeFiles(files) {
+  if (!Array.isArray(files)) return 0;
+  return files.filter((f) => typeof f === 'string' && INTAKE_FILE_RE.test(f)).length;
+}
+
+export async function fetchIntakeCount(jobId) {
+  if (!JOB_ID_RE.test(jobId)) return 0;
+  try {
+    const res = await fetch(`jobs/${encodeURIComponent(jobId)}/`, { cache: 'no-store' });
+    if (res.status === 404 || !res.ok) return null;
+    const hrefs = parseDirListing(await res.text());
+    return countIntakeFiles(hrefs);
+  } catch {
+    return null;
   }
 }
 

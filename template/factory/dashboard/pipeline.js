@@ -1,4 +1,5 @@
 import { aggregateCosts, formatCost, isCostUnknown, safeExternalUrl } from './api.js';
+import { isAnswered } from './state.js';
 
 export const LIVE_STAGES = new Set([
   'intake',
@@ -147,10 +148,25 @@ function fallbackEscalationSummary(job) {
   return 'Intake asked the issue author for clarification.';
 }
 
-function sortActiveJobs(jobs) {
+export function isJobAnswered(job, state) {
+  if (!job || job.stage !== 'needs-info') return false;
+  const count = state?.intakeCounts?.[job.id];
+  return isAnswered(job, Number.isInteger(count) ? count : undefined);
+}
+
+export function isUrgentWaiting(job, state) {
+  return WAITING_STAGES.has(job?.stage) && !isJobAnswered(job, state);
+}
+
+function sortActiveJobs(jobs, state) {
+  const rank = (j) => {
+    if (j.stage === 'needs-human') return 0;
+    if (j.stage === 'needs-info') return isJobAnswered(j, state) ? 2 : 1;
+    return 2;
+  };
   return [...jobs].sort((a, b) => {
-    const aWait = a.stage === 'needs-human' ? 0 : a.stage === 'needs-info' ? 1 : 2;
-    const bWait = b.stage === 'needs-human' ? 0 : b.stage === 'needs-info' ? 1 : 2;
+    const aWait = rank(a);
+    const bWait = rank(b);
     if (aWait !== bWait) return aWait - bWait;
     return String(b.started || '').localeCompare(String(a.started || ''));
   });
@@ -179,7 +195,7 @@ function matchesSearch(job, query) {
 
 export function renderEscalationBand(container, state, onOpenJob) {
   const waiting = (state.jobs || [])
-    .filter((j) => WAITING_STAGES.has(j.stage))
+    .filter((j) => isUrgentWaiting(j, state))
     .sort((a, b) => {
       if (a.stage !== b.stage) return a.stage === 'needs-human' ? -1 : 1;
       return String(b.started || '').localeCompare(String(a.started || ''));
@@ -347,9 +363,11 @@ function buildActiveTable(jobs, state, onOpenJob) {
 
   const tbody = document.createElement('tbody');
   for (const job of jobs) {
+    const answered = isJobAnswered(job, state);
     const tr = document.createElement('tr');
     if (job.id === state.selectedJobId) tr.classList.add('is-selected');
     if (job.stage === 'needs-human') tr.classList.add('is-human');
+    else if (answered) tr.classList.add('is-answered');
     else if (job.stage === 'needs-info') tr.classList.add('is-info');
 
     tr.addEventListener('click', (event) => {
@@ -414,7 +432,23 @@ function buildActiveTable(jobs, state, onOpenJob) {
     const tdStage = document.createElement('td');
     const stageStack = document.createElement('div');
     stageStack.className = 'cell-stack';
-    stageStack.appendChild(createStagePill(job.stage));
+    const stagePills = document.createElement('div');
+    stagePills.className = 'chip-row';
+    stagePills.appendChild(createStagePill(job.stage));
+    if (answered) {
+      const ansPill = document.createElement('span');
+      ansPill.className = 'pill pill-answered';
+      ansPill.title = 'Answered — ready for /factory run';
+      ansPill.textContent = 'Answered';
+      stagePills.appendChild(ansPill);
+    }
+    stageStack.appendChild(stagePills);
+    if (answered) {
+      const readySub = document.createElement('span');
+      readySub.className = 'cell-sub';
+      readySub.textContent = 'ready for /factory run';
+      stageStack.appendChild(readySub);
+    }
     if (job.round) {
       const roundSub = document.createElement('span');
       roundSub.className = 'cell-sub';
@@ -504,9 +538,11 @@ function buildActiveTable(jobs, state, onOpenJob) {
 }
 
 function buildBoardCard(job, state, onOpenJob) {
+  const answered = isJobAnswered(job, state);
   const card = document.createElement('article');
   card.className = 'board-card';
   if (job.stage === 'needs-human') card.classList.add('is-human');
+  else if (answered) card.classList.add('is-answered');
   else if (job.stage === 'needs-info') card.classList.add('is-info');
 
   card.addEventListener('click', (event) => {
@@ -592,6 +628,13 @@ function buildBoardCard(job, state, onOpenJob) {
 
   const badges = document.createElement('div');
   badges.className = 'chip-row';
+  if (answered) {
+    const ansPill = document.createElement('span');
+    ansPill.className = 'pill pill-answered';
+    ansPill.title = 'Answered — ready for /factory run';
+    ansPill.textContent = 'Answered';
+    badges.appendChild(ansPill);
+  }
   const rPill = createRiskPill(jobRisk(job));
   if (rPill) badges.appendChild(rPill);
   if (job.person_decides) {
@@ -644,7 +687,8 @@ function buildAdaptiveBoard(jobs, state, onOpenJob) {
 
   for (const { seg, items } of nonEmpty) {
     const col = document.createElement('section');
-    col.className = `board-col ${seg.tone === 'escalation' ? 'is-escalation' : ''}`;
+    const hasUrgent = seg.tone === 'escalation' && items.some((j) => isUrgentWaiting(j, state));
+    col.className = `board-col ${hasUrgent ? 'is-escalation' : ''}`;
     col.setAttribute('aria-label', seg.label);
 
     const head = document.createElement('div');
@@ -799,13 +843,17 @@ export function renderPipelineView(container, state, handlers) {
   const shell = ensurePipelineShell(container, handlers);
 
   const activeJobs = sortActiveJobs(
-    (state.jobs || []).filter((j) => KNOWN_STAGES.has(j.stage) && !TERMINAL_STAGES.has(j.stage))
+    (state.jobs || []).filter((j) => KNOWN_STAGES.has(j.stage) && !TERMINAL_STAGES.has(j.stage)),
+    state
   );
   const runningCount = activeJobs.filter((j) => LIVE_STAGES.has(j.stage)).length;
-  const waitingCount = activeJobs.filter((j) => WAITING_STAGES.has(j.stage)).length;
+  const waitingCount = activeJobs.filter((j) => isUrgentWaiting(j, state)).length;
+  const answeredCount = activeJobs.filter((j) => isJobAnswered(j, state)).length;
 
   const sub = shell.querySelector('[data-slot="subtitle"]');
-  sub.textContent = `${activeJobs.length} active · ${runningCount} running · ${waitingCount} waiting for input`;
+  sub.textContent =
+    `${activeJobs.length} active · ${runningCount} running · ${waitingCount} waiting for input` +
+    (answeredCount > 0 ? ` · ${answeredCount} answered` : '');
 
   for (const btn of shell.querySelectorAll('.segmented button')) {
     btn.setAttribute('aria-pressed', String(btn.dataset.mode === state.viewMode));
@@ -825,13 +873,16 @@ export function renderPipelineView(container, state, handlers) {
   const funnel = shell.querySelector('[data-slot="funnel"]');
   const funnelFrag = document.createDocumentFragment();
   for (const seg of FUNNEL_SEGMENTS) {
-    const count = activeJobs.filter((j) => seg.stages.includes(j.stage)).length;
+    const matching = activeJobs.filter((j) => seg.stages.includes(j.stage));
+    const count = matching.length;
+    const urgentCount =
+      seg.tone === 'escalation' ? matching.filter((j) => isUrgentWaiting(j, state)).length : count;
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'funnel-seg';
-    if (seg.tone === 'escalation') btn.classList.add('is-escalation');
-    if (count > 0) btn.classList.add('has-items');
-    else btn.classList.add('is-zero');
+    if (seg.tone === 'escalation' && urgentCount > 0) btn.classList.add('is-escalation');
+    if (urgentCount > 0) btn.classList.add('has-items');
+    else if (count === 0) btn.classList.add('is-zero');
     const selected = state.filters.stage === seg.id;
     btn.setAttribute('aria-pressed', String(selected));
     btn.addEventListener('click', () => {
