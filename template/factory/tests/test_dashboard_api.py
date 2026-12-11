@@ -703,6 +703,7 @@ class LocalAPITest(unittest.TestCase):
             "/api/backlog/0/board",
             "/api/backlog/-5/board",
             "/api/backlog/../board",
+            "/api/backlog/%D9%A1%D9%A2/board",
         ):
             status, _, body, _ = self.post_json(bad_path, {"priority": "P0"})
             self.assertEqual(status, 400, bad_path)
@@ -806,11 +807,12 @@ class LocalAPITest(unittest.TestCase):
             self.assertEqual(body["ok"], False)
         self.assertEqual(self.calls, [])
 
-        # Non-integer output from `job issue` -> 502
-        self.next_result = subprocess.CompletedProcess([], 0, stdout="oops\n", stderr="")
-        status, _, body, _ = self.post_json("/api/issues", {"title": "Broken CLI output"})
-        self.assertEqual(status, 502)
-        self.assertEqual(body["ok"], False)
+        # Non-integer or non-ASCII-digit output from `job issue` -> 502
+        for bad_stdout in ("oops\n", "١٢\n"):
+            self.next_result = subprocess.CompletedProcess([], 0, stdout=bad_stdout, stderr="")
+            status, _, body, _ = self.post_json("/api/issues", {"title": "Broken CLI output"})
+            self.assertEqual(status, 502, bad_stdout)
+            self.assertEqual(body["ok"], False)
 
     def test_enqueue_issue_invalidates_both_caches_and_validates(self):
         self._prime_backlog_and_other_caches()
@@ -846,6 +848,7 @@ class LocalAPITest(unittest.TestCase):
             "/api/issues/0/enqueue",
             "/api/issues/-2/enqueue",
             "/api/issues/../enqueue",
+            "/api/issues/%D9%A1%D9%A2/enqueue",
         ):
             status, _, body, _ = self.post_json(bad_path, {})
             self.assertEqual(status, 400, bad_path)

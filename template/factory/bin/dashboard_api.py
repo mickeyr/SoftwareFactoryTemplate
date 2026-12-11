@@ -22,7 +22,7 @@ CACHE_TTL = 15.0
 
 JOB_ID_RE = re.compile(r"\d{3,}-[a-z0-9]+(?:-[a-z0-9]+)*")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
-ISSUE_NUM_RE = re.compile(r"\d+")
+ISSUE_NUM_RE = re.compile(r"[0-9]+")
 JOB_ACTION_RE = re.compile(r"/api/jobs/([^/]+)/(feedback|reject|answer|approve)")
 BACKLOG_BOARD_RE = re.compile(r"/api/backlog/([^/]+)/board")
 ISSUE_ENQUEUE_RE = re.compile(r"/api/issues/([^/]+)/enqueue")
