@@ -61,6 +61,8 @@ class DashboardTest(unittest.TestCase):
         (self.factory / "bin").mkdir(parents=True)
         for name in ["bin/dashboard", "bin/store", "bin/portable.py", "dashboard.html"]:
             shutil.copy2(FACTORY / name, self.factory / name)
+        if (FACTORY / "dashboard").is_dir():
+            shutil.copytree(FACTORY / "dashboard", self.factory / "dashboard")
         self.jobs = self.factory / "jobs"
         self.tmp = self.outer / "tmp"
         self.tmp.mkdir()

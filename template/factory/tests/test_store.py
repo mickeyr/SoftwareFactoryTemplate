@@ -20,6 +20,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -859,7 +860,9 @@ class ServeTest(unittest.TestCase):
         [folder] = self.tmp.iterdir()
         self.assertTrue(folder.name.startswith("factory-live-"))
         self.assertEqual(sorted(p.name for p in folder.iterdir()), ["repo.git", "site"])
-        self.assertEqual(sorted(p.name for p in (folder / "site").iterdir()), ["dashboard.html", "jobs", "live.json"])
+        expected_site = (["dashboard", "dashboard.html", "jobs", "live.json"]
+                         if (STORE.parents[1] / "dashboard").is_dir() else ["dashboard.html", "jobs", "live.json"])
+        self.assertEqual(sorted(p.name for p in (folder / "site").iterdir()), expected_site)
         self.assertTrue((folder / "repo.git" / "HEAD").is_file())
         self.assertEqual([p.name for p in (folder / "site" / "jobs").iterdir()], ["001-a"])
         for path in ["/repo.git/HEAD", "/../repo.git/HEAD", "/%2e%2e/repo.git/HEAD"]:
@@ -893,6 +896,38 @@ class ServeTest(unittest.TestCase):
         with socket.socket() as s:
             s.bind(("127.0.0.1", port))
 
+    def test_serve_copies_only_matching_non_symlink_dashboard_assets(self):
+        self.git()
+        fake_factory = self.outer / "factory"
+        (fake_factory / "dashboard").mkdir(parents=True)
+        (fake_factory / "dashboard.html").write_text("html")
+        (fake_factory / "dashboard" / "app.js").write_text("js")
+        (fake_factory / "dashboard" / "styles.css").write_text("css")
+        (fake_factory / "dashboard" / "notes.txt").write_text("txt")
+        (fake_factory / "config.json").write_text("secret")
+        with contextlib.suppress(OSError, NotImplementedError):
+            (fake_factory / "dashboard" / "evil.js").symlink_to("../config.json")
+        copied_files = {}
+        served_root = {}
+
+        class FakeServer:
+            def serve_forever(self_inner):
+                copied_files.update({p.name: p.read_text() for p in (served_root["root"] / "dashboard").iterdir()})
+                raise KeyboardInterrupt
+
+        def fake_listen(port, root):
+            served_root["root"] = root
+            return FakeServer()
+
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        replace(self, store, FACTORY=fake_factory, listen=fake_listen)
+        with mock.patch.dict(os.environ, {"TMPDIR": str(self.tmp)}), \
+             mock.patch.object(store.threading, "Thread") as thread_cls, \
+             contextlib.redirect_stdout(io.StringIO()):
+            store.serve(0)
+        thread_cls.assert_called_once()
+        self.assertEqual(copied_files, {"app.js": "js", "styles.css": "css"})
+
 
 class HandlerTest(unittest.TestCase):
     """`store.Handler` in a server of its own, on a tree with the files the
@@ -901,20 +936,22 @@ class HandlerTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-        for path in ["dashboard.html", "config.json", "bin/job", "jobs/.dashboard-8000.json", "jobs/.store.git/HEAD",
+        self.root = Path(tmp.name)
+        for path in ["dashboard.html", "dashboard/app.js", "dashboard/styles.css", "dashboard/secret.txt",
+                     "config.json", "bin/job", "jobs/.dashboard-8000.json", "jobs/.store.git/HEAD",
                      "jobs/001-a/job.json", "jobs/001-a/issue.md", "jobs/001-a/notes.txt",
-                     "jobs/001-a/round-1/checks.md"]:
-            (root / path).parent.mkdir(parents=True, exist_ok=True)
-            (root / path).write_text(path)
-        server = store.Server(("127.0.0.1", 0), functools.partial(store.Handler, directory=str(root)))
+                     "jobs/001-a/round-1/checks.md", "jobs/001-a/proof/demo.png",
+                     "jobs/001-a/proof/clip.mp4", "jobs/001-a/proof/bad.svg"]:
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / path).write_text(path)
+        server = store.Server(("127.0.0.1", 0), functools.partial(store.Handler, directory=str(self.root)))
         self.port = server.server_port
         self.host = f"127.0.0.1:{self.port}"
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
 
-    def get(self, path, host):
+    def request(self, path, host):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         try:
             conn.putrequest("GET", path, skip_host=True)
@@ -922,9 +959,13 @@ class HandlerTest(unittest.TestCase):
                 conn.putheader("Host", host)
             conn.endheaders()
             res = conn.getresponse()
-            return res.status, res.read().decode()
+            return res.status, res.headers, res.read().decode()
         finally:
             conn.close()
+
+    def get(self, path, host):
+        status, _, body = self.request(path, host)
+        return status, body
 
     def links(self, path):
         status, body = self.get(path, self.host)
@@ -950,8 +991,39 @@ class HandlerTest(unittest.TestCase):
                      "/jobs/001-a/%2e%2e/%2e%2e/config.json", "/live.json"]:
             self.assertEqual(self.get(path, self.host)[0], 404, path)
         self.assertEqual(self.links("/jobs/"), ["001-a/"])
-        self.assertEqual(self.links("/jobs/001-a/"), ["issue.md", "job.json", "round-1/"])
+        self.assertEqual(self.links("/jobs/001-a/"), ["issue.md", "job.json", "proof/", "round-1/"])
         self.assertEqual(self.links("/jobs/001-a/round-1/"), ["checks.md"])
+
+    def test_dashboard_assets_and_proof_files_are_served(self):
+        status, headers, body = self.request("/dashboard/app.js", self.host)
+        self.assertEqual((status, body), (200, "dashboard/app.js"))
+        self.assertEqual(headers.get("Content-Type"), "text/javascript; charset=utf-8")
+
+        status, headers, body = self.request("/dashboard/styles.css", self.host)
+        self.assertEqual((status, body), (200, "dashboard/styles.css"))
+        self.assertEqual(headers.get("Content-Type"), "text/css; charset=utf-8")
+
+        for path in ["/jobs/001-a/proof/demo.png", "/jobs/001-a/proof/clip.mp4"]:
+            self.assertEqual(self.get(path, self.host), (200, path[1:]), path)
+        self.assertEqual(self.links("/jobs/001-a/proof/"), ["clip.mp4", "demo.png"])
+
+        for path in ["/dashboard/secret.txt", "/dashboard/../config.json", "/jobs/001-a/proof/bad.svg"]:
+            self.assertEqual(self.get(path, self.host)[0], 404, path)
+
+    def test_symlinks_in_dashboard_and_proof_are_refused(self):
+        try:
+            (self.root / "dashboard" / "evil.js").symlink_to("../config.json")
+            (self.root / "jobs" / "001-a" / "proof" / "leak.png").symlink_to("../../../config.json")
+            (self.root / "jobs" / "002-b").mkdir(parents=True)
+            (self.root / "jobs" / "002-b" / "proof").symlink_to("../001-a/proof")
+        except (OSError, NotImplementedError) as e:
+            self.skipTest(f"OS forbids symlinks: {e}")
+        self.assertEqual(self.get("/dashboard/evil.js", self.host)[0], 404)
+        self.assertEqual(self.get("/jobs/001-a/proof/leak.png", self.host)[0], 404)
+        self.assertEqual(self.get("/jobs/002-b/proof/", self.host)[0], 404)
+        self.assertEqual(self.get("/jobs/002-b/proof/demo.png", self.host)[0], 404)
+        self.assertEqual(self.links("/jobs/002-b/"), [])
+        self.assertEqual(self.links("/jobs/001-a/proof/"), ["clip.mp4", "demo.png"])
 
 
 if __name__ == "__main__":

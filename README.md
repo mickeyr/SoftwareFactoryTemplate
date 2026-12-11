@@ -133,8 +133,10 @@ cloud sets need GitHub.
 | `template/factory/bin/job`                 | The only writer of job state; every GitHub or Gitea call; reads Claude & AGY transcripts   |
 | `template/factory/bin/gate`                | The deterministic gate: `checks.sh`, protected paths, integration tests, Stop hooks        |
 | `template/factory/bin/route`               | Risk and surfaces → reviewers, their models, the builder's model, and Antigravity tiers    |
-| `template/factory/bin/store`               | Publishes job state to a branch; serves the remote dashboard                               |
+| `template/factory/bin/store`               | Publishes job state to a branch; serves the local and remote dashboards                    |
 | `template/factory/bin/dashboard`           | Starts the local or remote dashboard in the background, and stops them                     |
+| `template/factory/dashboard.html`          | Dashboard entry page (zero-build HTML shell)                                               |
+| `template/factory/dashboard/`              | Dashboard styles and native ES modules (pipeline, escalation band, history, inspector)     |
 | `template/factory/bin/inline-comments`     | Lists inline comments a branch adds; the gate's optional no-comments check                 |
 | `template/factory/bin/inline-comments-hook`| Optional Antigravity & Claude Code hook that refuses added inline comments                 |
 | `template/factory/bin/portable.py`         | What differs between Linux, macOS and Windows                                              |
@@ -211,8 +213,14 @@ cloud sets need GitHub.
 - **Costs.** `job summary` finds a job's cost in subagent transcripts across
   every Claude Code project folder and Antigravity brain folder, and says
   `unknown` when none is on the machine.
-- **Dashboards in the background.** `factory/bin/dashboard start local` (or
-  `start remote`) keeps serving after the terminal closes; `stop` ends them
+- **Dashboard.** Zero-build web UI (`factory/dashboard.html` and
+  `factory/dashboard/`) with a pinned escalation band for jobs needing human
+  input, an Active Pipeline view (6-stage funnel filter, Table and adaptive
+  Board layouts, search and risk filtering), a History view with partial-total
+  cost and duration summaries, a slide-over job inspector with local `proof/`
+  media gallery (or PR link notice in read-only remote mode), GitHub and Gitea
+  links, and automatic light/dark themes. `factory/bin/dashboard start local`
+  (or `start remote`) keeps serving after the terminal closes; `stop` ends them
   all. Linux and macOS.
 - **Job ids** are the issue number plus a title slug, so they never repeat
   between machines or sessions.

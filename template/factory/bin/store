@@ -66,7 +66,13 @@ JOB_ID = r"\d{3,}-[a-z0-9]+(?:-[a-z0-9]+)*"
 NAME = r"[A-Za-z0-9][A-Za-z0-9_-]*"
 ENTRY = re.compile(rf"({JOB_ID})/(?:job\.json|{NAME}\.md|round-\d+/{NAME}\.md)")
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
-SERVED = re.compile(rf"dashboard\.html|live\.json|jobs/(?:{JOB_ID}/(?:round-\d+/)?)?|jobs/{ENTRY.pattern}")
+DASHBOARD_ASSET = re.compile(r"[a-z0-9_-]+\.(?:css|js)")
+PROOF_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.(?:png|jpe?g|gif|webm|mp4)")
+SERVED = re.compile(
+    rf"dashboard\.html|dashboard/{DASHBOARD_ASSET.pattern}|live\.json"
+    rf"|jobs/(?:{JOB_ID}/(?:(?:round-\d+|proof)/)?)?|jobs/{ENTRY.pattern}"
+    rf"|jobs/{JOB_ID}/proof/{PROOF_NAME.pattern}"
+)
 
 
 class Failed(Exception):
@@ -447,13 +453,37 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def served_path(self):
         return urllib.parse.unquote(urllib.parse.urlsplit(self.path).path).removeprefix("/")
 
+    def guess_type(self, path):
+        ext = os.path.splitext(urllib.parse.urlsplit(str(path)).path)[1].lower()
+        if ext == ".js":
+            return "text/javascript; charset=utf-8"
+        if ext == ".css":
+            return "text/css; charset=utf-8"
+        return super().guess_type(path)
+
+    def is_safe_file(self, rel_path):
+        base = Path(self.directory)
+        parts = [p for p in rel_path.split("/") if p]
+        if any(p in (".", "..") or "\\" in p for p in parts):
+            return False
+        cur = base
+        for part in parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return False
+        try:
+            return cur.resolve().is_relative_to(base.resolve())
+        except OSError:
+            return False
+
     def send_head(self):
         port = self.server.server_port
         if self.headers.get("Host", "").lower() not in (f"127.0.0.1:{port}", f"localhost:{port}"):
             self.send_error(403, f"Host must be 127.0.0.1:{port} or localhost:{port}; "
                                  f"open http://127.0.0.1:{port}/dashboard.html")
             return None
-        if not SERVED.fullmatch(self.served_path()):
+        rel = self.served_path()
+        if not SERVED.fullmatch(rel) or not self.is_safe_file(rel):
             self.send_error(404)
             return None
         return super().send_head()
@@ -461,12 +491,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def list_directory(self, path):
         base = self.served_path()
         try:
-            names = [n + "/" if os.path.isdir(os.path.join(path, n)) else n for n in os.listdir(path)]
+            names = [n + "/" if os.path.isdir(os.path.join(path, n)) else n
+                     for n in os.listdir(path) if not os.path.islink(os.path.join(path, n))]
         except OSError:
             self.send_error(404)
             return None
         body = "".join(f'<a href="{urllib.parse.quote(n)}">{html.escape(n)}</a>\n'
-                       for n in sorted(names) if SERVED.fullmatch(base + n)).encode()
+                       for n in sorted(names) if SERVED.fullmatch(base + n) and self.is_safe_file(base + n)).encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -510,6 +541,13 @@ def serve(port):
     try:
         root.mkdir()
         shutil.copy(FACTORY / "dashboard.html", root / "dashboard.html")
+        dash_dir = FACTORY / "dashboard"
+        if dash_dir.is_dir() and not dash_dir.is_symlink():
+            dest = root / "dashboard"
+            dest.mkdir()
+            for p in dash_dir.iterdir():
+                if not p.is_symlink() and p.is_file() and DASHBOARD_ASSET.fullmatch(p.name):
+                    shutil.copy(p, dest / p.name)
         view = LiveView(root, tmp / "repo.git", branch)
         try:
             server = listen(port, root)
