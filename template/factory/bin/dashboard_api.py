@@ -20,10 +20,11 @@ MAX_BODY = 256 * 1024  # 256 KiB
 DEFAULT_TIMEOUT = 60
 CACHE_TTL = 15.0
 
-JOB_ID_RE = re.compile(r"\d{3,}-[a-z0-9]+(?:-[a-z0-9]+)*")
+JOB_ID_RE = re.compile(r"\d{3,}-[a-z0-9]+(?:-[a-z0-9]+)*", re.ASCII)
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 ISSUE_NUM_RE = re.compile(r"[0-9]+")
 JOB_ACTION_RE = re.compile(r"/api/jobs/([^/]+)/(feedback|reject|answer|approve)")
+JOB_DIFF_RE = re.compile(r"/api/jobs/([^/]+)/diff")
 BACKLOG_BOARD_RE = re.compile(r"/api/backlog/([^/]+)/board")
 ISSUE_ENQUEUE_RE = re.compile(r"/api/issues/([^/]+)/enqueue")
 
@@ -390,6 +391,13 @@ class LocalAPI:
 
         return self._cached_get("other_issues", refresh, load)
 
+    def _handle_job_diff(self, job_id):
+        if not JOB_ID_RE.fullmatch(job_id):
+            raise APIError(400, "invalid job id")
+        res = self._exec_job(["diff", job_id, "--json"], timeout=DEFAULT_TIMEOUT)
+        parsed = _parse_json_object_stdout(res, "diff")
+        return {**parsed, "ok": True}
+
     def _handle_backlog_board(self, issue_raw, body):
         issue = _parse_issue_number(issue_raw)
         priority = _parse_board_field(body, "priority")
@@ -453,6 +461,9 @@ class LocalAPI:
                 return True
             if path == "/api/issues/other":
                 _send_json(handler, 200, self._handle_other_issues_get(_wants_refresh(query)))
+                return True
+            if (diff_match := JOB_DIFF_RE.fullmatch(path)):
+                _send_json(handler, 200, self._handle_job_diff(diff_match.group(1)))
                 return True
             raise APIError(404, "not found")
         except APIError as e:
