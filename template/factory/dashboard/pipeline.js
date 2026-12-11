@@ -133,9 +133,12 @@ function summarizeHarness(job) {
   return parts;
 }
 
-function findBacklogEnrichment(state, job) {
-  const items = state.backlog?.items;
-  if (!Array.isArray(items) || !job?.issue) return null;
+export function findBacklogEnrichment(state, job) {
+  if (!job?.issue) return null;
+  const fromMap = state?.boardByIssue?.[job.issue];
+  if (fromMap) return fromMap;
+  const items = state?.backlog?.items;
+  if (!Array.isArray(items)) return null;
   return items.find((item) => item.issue === job.issue) || null;
 }
 
@@ -172,10 +175,11 @@ function sortActiveJobs(jobs, state) {
   });
 }
 
-function matchesSearch(job, query) {
+function matchesSearch(job, query, state = null) {
   if (!query) return true;
   const q = query.trim().toLowerCase();
   if (!q) return true;
+  const enrichment = state ? findBacklogEnrichment(state, job) : null;
   const haystack = [
     job.id,
     `#${job.issue}`,
@@ -184,6 +188,8 @@ function matchesSearch(job, query) {
     job.branch,
     job.stage,
     jobRisk(job),
+    enrichment?.priority || '',
+    enrichment?.sprint_title || '',
   ]
     .filter(Boolean)
     .join(' ')
@@ -396,7 +402,7 @@ function buildActiveTable(jobs, state, onOpenJob) {
     }
     if (enrichment?.sprint_title) {
       const sp = document.createElement('span');
-      sp.className = 'pill';
+      sp.className = 'pill pill-sprint';
       sp.textContent = enrichment.sprint_title;
       top.appendChild(sp);
     }
@@ -649,6 +655,12 @@ function buildBoardCard(job, state, onOpenJob) {
     p.className = 'pill pill-priority';
     p.textContent = enrichment.priority;
     badges.appendChild(p);
+  }
+  if (enrichment?.sprint_title) {
+    const sp = document.createElement('span');
+    sp.className = 'pill pill-sprint';
+    sp.textContent = enrichment.sprint_title;
+    badges.appendChild(sp);
   }
   if (badges.childNodes.length > 0) card.appendChild(badges);
 
@@ -906,7 +918,7 @@ export function renderPipelineView(container, state, handlers) {
   const filtered = activeJobs.filter((j) => {
     if (activeSeg && !activeSeg.stages.includes(j.stage)) return false;
     if (state.filters.risk !== 'all' && jobRisk(j) !== state.filters.risk) return false;
-    if (!matchesSearch(j, state.filters.query)) return false;
+    if (!matchesSearch(j, state.filters.query, state)) return false;
     return true;
   });
 

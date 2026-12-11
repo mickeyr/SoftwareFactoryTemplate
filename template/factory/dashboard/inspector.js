@@ -120,8 +120,11 @@ let lastRenderedSignature = '';
 const SHORT_REVIEWER = { code: 'code', ux: 'ux', ui: 'ui', security: 'sec' };
 
 function findBacklogItem(state, job) {
-  const items = state.backlog?.items;
-  if (!Array.isArray(items) || !job?.issue) return null;
+  if (!job?.issue) return null;
+  const fromMap = state?.boardByIssue?.[job.issue];
+  if (fromMap) return fromMap;
+  const items = state?.backlog?.items;
+  if (!Array.isArray(items)) return null;
   return items.find((item) => item.issue === job.issue) || null;
 }
 
@@ -209,12 +212,20 @@ function createHeader(job, state, activeTab, handlers) {
     pills.appendChild(pd);
   }
 
+  const backlogItem = findBacklogItem(state, job);
   const priority = getPriorityDisplay(state, job);
   if (priority) {
     const pr = document.createElement('span');
     pr.className = 'pill pill-priority';
     pr.textContent = `priority: ${priority}`;
     pills.appendChild(pr);
+  }
+
+  if (backlogItem?.sprint_title) {
+    const sp = document.createElement('span');
+    sp.className = 'pill pill-sprint';
+    sp.textContent = `sprint: ${backlogItem.sprint_title}`;
+    pills.appendChild(sp);
   }
 
   if (job.escalated_from) {

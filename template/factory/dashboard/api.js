@@ -135,26 +135,7 @@ export async function fetchCapabilities() {
   }
 }
 
-export async function postApi(path, body = {}, options = {}) {
-  const token = options.token ?? cachedCsrfToken;
-  if (!token) {
-    const err = new Error('Local API write token is unavailable. Reload from store local.');
-    err.status = 403;
-    throw err;
-  }
-
-  const url = String(path || '').replace(/^\/+/, '');
-  const res = await fetch(url, {
-    method: 'POST',
-    cache: 'no-store',
-    credentials: 'same-origin',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Factory-Token': token,
-    },
-    body: JSON.stringify(body ?? {}),
-  });
-
+async function parseApiResponse(res) {
   const rawText = await res.text();
   let data = null;
   if (rawText) {
@@ -177,6 +158,75 @@ export async function postApi(path, body = {}, options = {}) {
   }
 
   return data && typeof data === 'object' ? data : { ok: true };
+}
+
+export async function getApi(path) {
+  const url = String(path || '').replace(/^\/+/, '');
+  const res = await fetch(url, {
+    method: 'GET',
+    cache: 'no-store',
+    credentials: 'same-origin',
+  });
+  return parseApiResponse(res);
+}
+
+export async function postApi(path, body = {}, options = {}) {
+  const token = options.token ?? cachedCsrfToken;
+  if (!token) {
+    const err = new Error('Local API write token is unavailable. Reload from store local.');
+    err.status = 403;
+    throw err;
+  }
+
+  const url = String(path || '').replace(/^\/+/, '');
+  const res = await fetch(url, {
+    method: 'POST',
+    cache: 'no-store',
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Factory-Token': token,
+    },
+    body: JSON.stringify(body ?? {}),
+  });
+
+  return parseApiResponse(res);
+}
+
+function normalizeIssueNumber(issue) {
+  const num = Number(issue);
+  if (!Number.isInteger(num) || num <= 0) {
+    const err = new Error('Invalid issue number');
+    err.status = 400;
+    throw err;
+  }
+  return num;
+}
+
+export async function fetchBacklog(refresh = false) {
+  return getApi(refresh ? '/api/backlog?refresh=1' : '/api/backlog');
+}
+
+export async function fetchOtherIssues(refresh = false) {
+  return getApi(refresh ? '/api/issues/other?refresh=1' : '/api/issues/other');
+}
+
+export async function updateBoardItem(issue, patch = {}, options = {}) {
+  const num = normalizeIssueNumber(issue);
+  return postApi(`/api/backlog/${num}/board`, patch, options);
+}
+
+export async function rollSprints(options = {}) {
+  return postApi('/api/backlog/roll', {}, options);
+}
+
+export async function createIssue(title, body = '', options = {}) {
+  return postApi('/api/issues', { title, body }, options);
+}
+
+export async function enqueueIssue(issue, options = {}) {
+  const num = normalizeIssueNumber(issue);
+  return postApi(`/api/issues/${num}/enqueue`, {}, options);
 }
 
 export function countIntakeFiles(files) {

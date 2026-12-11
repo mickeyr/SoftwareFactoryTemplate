@@ -106,6 +106,22 @@ export function isLocalMode(state) {
   return !state.live;
 }
 
+export function buildBoardByIssue(backlog) {
+  const map = {};
+  const items = backlog?.items;
+  if (!Array.isArray(items)) return map;
+  for (const item of items) {
+    if (!item || !Number.isInteger(item.issue) || item.issue <= 0) continue;
+    map[item.issue] = {
+      priority: typeof item.priority === 'string' && item.priority ? item.priority : null,
+      sprint_id: item.sprint_id !== undefined && item.sprint_id !== null ? item.sprint_id : null,
+      sprint_title: typeof item.sprint_title === 'string' && item.sprint_title ? item.sprint_title : null,
+      deferred: Boolean(item.deferred),
+    };
+  }
+  return map;
+}
+
 const initialHash = parseLocationHash();
 
 let currentState = {
@@ -129,6 +145,14 @@ let currentState = {
   inspectorTab: initialHash.inspectorTab || 'overview',
   inspectorFile: null,
   backlog: null,
+  backlogLoading: false,
+  backlogError: null,
+  otherIssues: null,
+  otherIssuesLoading: false,
+  otherIssuesError: null,
+  backlogSubTab: 'queue',
+  otherIssuesQuery: '',
+  boardByIssue: {},
   escalationSummaries: {},
   roundVerdicts: {},
   intakeCounts: {},
@@ -265,7 +289,14 @@ export const store = {
 
   setState(patch, { syncHash = false } = {}) {
     const prev = currentState;
-    currentState = { ...currentState, ...patch };
+    const nextPatch = { ...patch };
+    if (
+      Object.prototype.hasOwnProperty.call(nextPatch, 'backlog') &&
+      !Object.prototype.hasOwnProperty.call(nextPatch, 'boardByIssue')
+    ) {
+      nextPatch.boardByIssue = buildBoardByIssue(nextPatch.backlog);
+    }
+    currentState = { ...currentState, ...nextPatch };
     if (syncHash) updateHash(currentState);
     notify(prev);
   },
@@ -319,6 +350,33 @@ export const store = {
   setInspectorFile(file) {
     if (file === currentState.inspectorFile) return;
     this.setState({ inspectorFile: file });
+  },
+
+  setBacklog(backlog) {
+    this.setState({
+      backlog,
+      backlogError: null,
+      boardByIssue: buildBoardByIssue(backlog),
+    });
+  },
+
+  setOtherIssues(otherIssues) {
+    this.setState({
+      otherIssues,
+      otherIssuesError: null,
+    });
+  },
+
+  setBacklogSubTab(subTab) {
+    if (subTab !== 'queue' && subTab !== 'other') return;
+    if (subTab === currentState.backlogSubTab) return;
+    this.setState({ backlogSubTab: subTab });
+  },
+
+  setOtherIssuesQuery(query) {
+    const next = String(query ?? '');
+    if (next === currentState.otherIssuesQuery) return;
+    this.setState({ otherIssuesQuery: next });
   },
 };
 
