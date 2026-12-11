@@ -14,6 +14,7 @@ import io
 import json
 import shutil
 import sys
+import threading
 import unittest
 from datetime import date
 from pathlib import Path
@@ -267,6 +268,169 @@ class QueueOrderTest(JobFilesTest):
             job.cmd_queue()
         self.assertEqual([line.split("\t")[1] for line in out.getvalue().splitlines()], ["1", "2"])
 
+    def test_queue_json_returns_exact_order_sprints_and_holds(self):
+        sprints = [
+            {"id": "it0", "title": "Sprint 0", "start": date(2026, 11, 23), "end": date(2026, 11, 30)},
+            {"id": "it1", "title": "Sprint 1", "start": date(2026, 11, 30), "end": date(2026, 12, 7)},
+            {"id": "it2", "title": "Sprint 2", "start": date(2026, 12, 7), "end": date(2026, 12, 14)},
+        ]
+        self.make_job(id="010-run", issue=10, title="Issue 10", stage="build", round=1)
+
+        def make_issue(n, body="", labels=("factory",)):
+            return {
+                "number": n,
+                "title": f"Issue {n}",
+                "body": body,
+                "html_url": f"https://github.com/o/r/issues/{n}",
+                "labels": [{"name": lb} for lb in labels],
+            }
+
+        issues = [
+            make_issue(1),
+            make_issue(2),
+            make_issue(3, labels=("factory", "bug")),
+            make_issue(4),
+            make_issue(5, body="Depends on #99"),
+            make_issue(10),
+        ]
+        entries = {
+            1: {"priority": None, "sprint": None},
+            2: {"priority": "P1", "sprint": None},
+            3: {"priority": "P0", "sprint": "it1"},
+            4: {"priority": "P2", "sprint": "it1"},
+            5: {"priority": "P0", "sprint": "it1"},
+            10: {"priority": "P1", "sprint": "it1"},
+        }
+        self.gh.answers["GET repos/o/r/issues/99"] = {
+            "number": 99, "state": "open", "state_reason": None,
+            "html_url": "https://github.com/o/r/issues/99",
+        }
+        replace(self, BOARD=GITHUB_BOARD, CONCURRENCY=2, queue_issues=lambda: issues,
+                board_entries=lambda found: entries, board_sprints=lambda: sprints, today=lambda: DAY)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            job.main(["queue", "--json"])
+        data = json.loads(out.getvalue())
+
+        self.assertTrue(data["board_enabled"])
+        self.assertEqual(data["priorities"], ["P0", "P1", "P2"])
+        self.assertEqual(data["deferred"], ["P2"])
+        self.assertEqual(data["concurrency"], 2)
+        self.assertEqual(data["running_count"], 1)
+        self.assertEqual(data["current_sprint"], {
+            "id": "it1", "title": "Sprint 1", "start": "2026-11-30", "end": "2026-12-07",
+        })
+        self.assertEqual(data["sprints"], [
+            {"id": "it0", "title": "Sprint 0", "start": "2026-11-23", "end": "2026-11-30"},
+            {"id": "it1", "title": "Sprint 1", "start": "2026-11-30", "end": "2026-12-07"},
+            {"id": "it2", "title": "Sprint 2", "start": "2026-12-07", "end": "2026-12-14"},
+        ])
+        self.assertEqual(
+            [(it["order"], it["issue"], it["action"], it["note"], it["deferred"], it["job_id"], it["stage"])
+             for it in data["items"]],
+            [
+                (1, 10, "resume", "round 1", False, "010-run", "build"),
+                (2, 3, "new", "", False, None, None),
+                (3, 2, "hold", "concurrency 2 reached", False, None, None),
+                (4, 1, "hold", "concurrency 2 reached", False, None, None),
+                (None, 4, "wait", "priority P2 is deferred (board.deferred)", True, None, None),
+                (None, 5, "hold", "waiting for #99", False, None, None),
+            ],
+        )
+        by_issue = {it["issue"]: it for it in data["items"]}
+        self.assertEqual(by_issue[3], {
+            "order": 2,
+            "issue": 3,
+            "title": "Issue 3",
+            "url": "https://github.com/o/r/issues/3",
+            "action": "new",
+            "note": "",
+            "priority": "P0",
+            "sprint_id": "it1",
+            "sprint_title": "Sprint 1",
+            "deferred": False,
+            "job_id": None,
+            "stage": None,
+            "labels": ["factory", "bug"],
+        })
+
+        # Board off returns board_enabled=False and empty board metadata in issue-number order.
+        replace(self, BOARD={}, board_entries=lambda found: self.fail("read the board while it is off"),
+                board_sprints=lambda: self.fail("read sprints while board is off"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            job.main(["queue", "--json"])
+        off_data = json.loads(out.getvalue())
+        self.assertFalse(off_data["board_enabled"])
+        self.assertEqual(off_data["priorities"], [])
+        self.assertEqual(off_data["deferred"], [])
+        self.assertIsNone(off_data["current_sprint"])
+        self.assertEqual(off_data["sprints"], [])
+        self.assertEqual([it["issue"] for it in off_data["items"]], [10, 1, 2, 3, 4, 5])
+
+    def test_queue_json_is_strictly_read_only_even_when_job_locked(self):
+        self.make_job(id="001-merged", issue=1, title="Issue 1", stage="needs-human", pr=77)
+        self.make_job(id="002-split", issue=2, title="Issue 2", stage="split", slices=[41, 42],
+                      ended="2026-01-01T01:00:00Z")
+        self.gh.answers["GET repos/o/r/pulls/77"] = {"state": "closed", "merged": True}
+        self.gh.answers["GET repos/o/r/issues/41"] = {
+            "number": 41, "state": "closed", "state_reason": "completed",
+            "html_url": "https://github.com/o/r/issues/41",
+        }
+        self.gh.answers["GET repos/o/r/issues/42"] = {
+            "number": 42, "state": "closed", "state_reason": "completed",
+            "html_url": "https://github.com/o/r/issues/42",
+        }
+        issues = [
+            {"number": 1, "title": "Issue 1", "body": "", "html_url": "https://github.com/o/r/issues/1",
+             "labels": [{"name": "factory"}]},
+            {"number": 2, "title": "Issue 2", "body": "", "html_url": "https://github.com/o/r/issues/2",
+             "labels": [{"name": "factory"}]},
+        ]
+        replace(self, BOARD={}, CONCURRENCY=3, queue_issues=lambda: issues,
+                advance=lambda *a, **kw: self.fail("queue --json must not call advance"),
+                save=lambda *a, **kw: self.fail("queue --json must not call save"),
+                label=lambda *a, **kw: self.fail("queue --json must not call label"))
+
+        lock_path = job.job_dir("001-merged") / ".lock"
+        lock_file = open(lock_path, "w")
+        self.addCleanup(lock_file.close)
+        job.portable.lock(lock_file)
+
+        out = io.StringIO()
+        err = io.StringIO()
+        raised = []
+
+        def run_cmd():
+            try:
+                with mock.patch.object(job.store, "close_merged",
+                                       side_effect=AssertionError("queue --json must not call close_merged")), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    job.main(["queue", "--json"])
+            except BaseException as exc:
+                raised.append(exc)
+
+        t = threading.Thread(target=run_cmd, daemon=True)
+        t.start()
+        t.join(timeout=3)
+        self.assertFalse(t.is_alive(), "job queue --json blocked on a locked job")
+        if raised:
+            raise raised[0]
+
+        self.assertEqual(job._locks, {})
+        self.assertEqual(json.loads((job.job_dir("001-merged") / "job.json").read_text())["stage"], "needs-human")
+        writes = [c for c in self.gh.calls if any(m in c for m in ("POST", "PATCH", "PUT", "DELETE"))]
+        self.assertEqual(writes, [])
+        self.assertNotIn("GET repos/o/r/pulls/77", self.gh.keys())
+
+        data = json.loads(out.getvalue())
+        by_issue = {it["issue"]: it for it in data["items"]}
+        self.assertEqual(by_issue[1]["action"], "wait")
+        self.assertEqual(by_issue[1]["stage"], "needs-human")
+        self.assertEqual(by_issue[2]["action"], "skip")
+        self.assertEqual(by_issue[2]["stage"], "split")
+        self.assertIn("every slice is closed as completed", by_issue[2]["note"])
+
 
 def intake_with(priority):
     text = intake_md()
@@ -334,6 +498,7 @@ class BoardCommandTest(unittest.TestCase):
 
     def setUp(self):
         self.sets = []
+        self.real_board_set = job.board_set
         replace(self, BOARD=GITHUB_BOARD, board_sprints=lambda: self.SPRINTS, today=lambda: DAY,
                 queue_issues=lambda: [queue_issue(1), queue_issue(2), queue_issue(3)],
                 board_entries=lambda issues: {1: {"priority": "P1", "sprint": "it0"},
@@ -362,6 +527,47 @@ class BoardCommandTest(unittest.TestCase):
         self.assertEqual(self.sets, [("3", {"priority": "P0", "sprint": self.SPRINTS[2]}),
                                      ("3", {"priority": None, "sprint": False}),
                                      ("3", {"priority": None, "sprint": self.SPRINTS[0]})])
+
+    def test_board_set_priority_none_clears_github_and_gitea(self):
+        with self.subTest("github existing item via CLI"):
+            replace(self, BOARD=GITHUB_BOARD, GITEA=False, board_set=self.real_board_set,
+                    board_sprints=lambda: self.SPRINTS, today=lambda: DAY)
+            gh = FakeGh(self, items=[[item(10, 5, "P1", "it1")]])
+            out = self.board("set", "5", "--priority", "none")
+            self.assertEqual(out, "#5: priority none\n")
+            self.assertFalse([c for c in gh.calls if "POST" in c])
+            self.assertEqual(gh.calls[-1][:3], ["gh", "api", f"{PATH}/items/10"])
+            self.assertEqual(gh.bodies[-1], {"fields": [{"id": 3, "value": None}]})
+
+        with self.subTest("github missing item is clean no-op"):
+            replace(self, BOARD=GITHUB_BOARD, GITEA=False, board_set=self.real_board_set)
+            gh = FakeGh(self, items=[[]])
+            job.board_set(6, priority=False)
+            self.assertFalse([c for c in gh.calls if "POST" in c])
+            self.assertEqual(gh.bodies, [])
+
+        with self.subTest("gitea removes all priority prefix labels via CLI"):
+            calls = []
+            replace(self, BOARD=GITEA_BOARD, GITEA=True, board_set=self.real_board_set,
+                    board_sprints=lambda: [], today=lambda: DAY,
+                    api=lambda path, *args: calls.append([path, *args]) or "",
+                    api_json=lambda path, *args: {
+                        "labels": [{"name": "priority:P1"}, {"name": "priority:P2"}, {"name": "factory"}]
+                    })
+            out = self.board("set", "5", "--priority", "none")
+            self.assertEqual(out, "#5: priority none\n")
+            self.assertEqual(calls, [
+                ["issues/5/labels/priority%3AP1", "-X", "DELETE"],
+                ["issues/5/labels/priority%3AP2", "-X", "DELETE"],
+            ])
+
+        with self.subTest("gitea with no priority labels writes nothing"):
+            calls = []
+            replace(self, BOARD=GITEA_BOARD, GITEA=True, board_set=self.real_board_set,
+                    api=lambda path, *args: calls.append([path, *args]) or "",
+                    api_json=lambda path, *args: {"labels": [{"name": "factory"}]})
+            job.board_set(5, priority=False)
+            self.assertEqual(calls, [])
 
     def test_bad_values_are_refused(self):
         for args in [("set", "3", "--priority", "P9"), ("set", "3", "--sprint", "Sprint 9"),

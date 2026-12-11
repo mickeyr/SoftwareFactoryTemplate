@@ -698,7 +698,8 @@ a {
   color: var(--ink);
 }
 
-.segmented button[aria-pressed="true"] {
+.segmented button[aria-pressed="true"],
+.segmented button[aria-selected="true"] {
   background: var(--surface);
   color: var(--ink);
   font-weight: 600;
@@ -786,6 +787,11 @@ a {
 .btn-ghost:hover {
   background: var(--surface-2);
   color: var(--ink);
+}
+
+.btn-sm {
+  padding: 4px 10px;
+  font-size: 12px;
 }
 
 /* ---- 6-Segment Funnel Filter ---- */
@@ -988,6 +994,36 @@ a {
   background: var(--accent-soft);
   border-color: color-mix(in srgb, var(--accent) 40%, transparent);
   color: var(--accent);
+}
+
+.pill-sprint {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  color: var(--ink-2);
+}
+
+.pill-queue-next {
+  background: var(--pass-soft);
+  border-color: color-mix(in srgb, var(--pass) 40%, transparent);
+  color: var(--pass);
+}
+
+.pill-queue-queued {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  color: var(--accent);
+}
+
+.pill-queue-hold {
+  background: var(--warn-soft);
+  border-color: color-mix(in srgb, var(--warn) 40%, transparent);
+  color: var(--warn);
+}
+
+.pill-queue-muted {
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--muted);
 }
 
 .pill-answered {
@@ -1693,11 +1729,9 @@ a {
 }
 
 .action-bar-textarea,
-.dialog-textarea {
+.dialog-textarea,
+.dialog-input {
   width: 100%;
-  min-height: 70px;
-  max-height: 220px;
-  resize: vertical;
   padding: 8px 10px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
@@ -1707,14 +1741,24 @@ a {
   line-height: 1.45;
 }
 
+.action-bar-textarea,
+.dialog-textarea {
+  min-height: 70px;
+  max-height: 220px;
+  resize: vertical;
+}
+
 .action-bar-textarea[aria-invalid="true"],
 .dialog-textarea[aria-invalid="true"],
-.dialog-textarea:user-invalid {
+.dialog-textarea:user-invalid,
+.dialog-input[aria-invalid="true"],
+.dialog-input:user-invalid {
   border-color: var(--danger);
 }
 
 .action-bar-textarea:disabled,
-.dialog-textarea:disabled {
+.dialog-textarea:disabled,
+.dialog-input:disabled {
   opacity: 0.65;
   cursor: not-allowed;
 }
@@ -2285,6 +2329,197 @@ dialog::backdrop {
   padding: 14px 20px;
   border-top: 1px solid var(--border);
   background: var(--surface-2);
+}
+
+/* ---- Backlog & Repo Intake View ---- */
+
+.backlog-results {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.backlog-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--border));
+  border-radius: var(--radius-md);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.backlog-board-notice {
+  padding: 10px 14px;
+}
+
+.backlog-notice-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-2);
+}
+
+.backlog-notice-text code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 1px 5px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--ink);
+}
+
+.backlog-table tbody tr {
+  cursor: default;
+}
+
+.backlog-table tbody tr.is-saving {
+  opacity: 0.72;
+}
+
+.backlog-table tbody tr.is-deferred {
+  opacity: 0.8;
+}
+
+.backlog-order-cell {
+  width: 56px;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.backlog-issue-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 240px;
+}
+
+.backlog-issue-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.backlog-issue-num {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+  text-decoration: none;
+}
+
+a.backlog-issue-num:hover {
+  text-decoration: underline;
+}
+
+.backlog-issue-title {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--ink);
+}
+
+.backlog-job-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.backlog-job-link:hover {
+  border-color: var(--accent);
+  text-decoration: underline;
+}
+
+.backlog-saving-tag {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--info);
+}
+
+.issue-label-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.backlog-control-cell {
+  width: 150px;
+  white-space: nowrap;
+}
+
+.backlog-select-wrap {
+  display: inline-flex;
+  align-items: center;
+  width: 100%;
+}
+
+.backlog-select {
+  width: 100%;
+  min-width: 118px;
+  max-width: 190px;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.backlog-select:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+}
+
+.backlog-select:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.backlog-status-detail {
+  max-width: 280px;
+  white-space: normal;
+  line-height: 1.35;
+}
+
+.backlog-author-cell {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.backlog-action-cell {
+  width: 170px;
+  white-space: nowrap;
+}
+
+.new-issue-dialog {
+  max-width: min(580px, calc(100vw - 32px));
 }
 
 /* ---- Responsive Breakpoints ---- */

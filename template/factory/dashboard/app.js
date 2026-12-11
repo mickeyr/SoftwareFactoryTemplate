@@ -1,12 +1,19 @@
 import {
   aggregateCosts,
+  createIssue,
+  enqueueIssue,
+  fetchBacklog,
   fetchCapabilities,
   fetchIntakeCount,
   fetchJobs,
   fetchLive,
+  fetchOtherIssues,
   fetchRoundVerdicts,
   fetchText,
+  rollSprints,
+  updateBoardItem,
 } from './api.js';
+import { renderBacklogView } from './backlog.js';
 import { renderInspector } from './inspector.js';
 import { summarizeSection } from './markdown.js';
 import {
@@ -29,6 +36,10 @@ const escalationSummaryCache = new Map(); // "<job.id>:<stage>:<round>" -> strin
 let pollTimer = null;
 let inflightPoll = null;
 let pendingRefresh = false;
+let backlogSeq = 0;
+let inflightBacklog = null;
+let otherIssuesSeq = 0;
+let inflightOtherIssues = null;
 
 export function registerRouteRenderer(name, fn) {
   if (typeof name !== 'string' || typeof fn !== 'function') return;
@@ -79,9 +90,15 @@ function updateRail(state) {
   }
 
   const backlogBadge = document.getElementById('nav-badge-backlog');
-  if (backlogBadge && state.backlog && Array.isArray(state.backlog.items)) {
-    backlogBadge.hidden = false;
-    backlogBadge.textContent = String(state.backlog.items.length);
+  if (backlogBadge) {
+    if (state.backlog && Array.isArray(state.backlog.items)) {
+      backlogBadge.hidden = false;
+      backlogBadge.textContent = String(state.backlog.items.length);
+      backlogBadge.setAttribute('aria-label', `${state.backlog.items.length} backlog issues`);
+    } else {
+      backlogBadge.hidden = true;
+      backlogBadge.textContent = '';
+    }
   }
 
   // Mode subtext
@@ -192,9 +209,80 @@ function updateTotals(state) {
   el.textContent = `${running} running · ${cost.label} API-equivalent`;
 }
 
+async function loadBacklog(refresh = false) {
+  if (!store.getState().capabilities?.writable) return null;
+  if (inflightBacklog && !refresh) return inflightBacklog;
+  const seq = ++backlogSeq;
+  store.setState({ backlogLoading: true, backlogError: null });
+  const req = (async () => {
+    try {
+      const data = await fetchBacklog(refresh);
+      if (seq !== backlogSeq) return data;
+      store.setState({
+        backlog: data,
+        backlogLoading: false,
+        backlogError: null,
+      });
+      return data;
+    } catch (err) {
+      if (seq !== backlogSeq) return null;
+      const msg = err instanceof Error ? err.message : String(err);
+      store.setState({
+        backlogLoading: false,
+        backlogError: msg,
+      });
+      return null;
+    } finally {
+      if (seq === backlogSeq) {
+        inflightBacklog = null;
+      }
+    }
+  })();
+  inflightBacklog = req;
+  return req;
+}
+
+async function loadOtherIssues(refresh = false) {
+  if (!store.getState().capabilities?.writable) return null;
+  if (inflightOtherIssues && !refresh) return inflightOtherIssues;
+  const seq = ++otherIssuesSeq;
+  store.setState({ otherIssuesLoading: true, otherIssuesError: null });
+  const req = (async () => {
+    try {
+      const data = await fetchOtherIssues(refresh);
+      if (seq !== otherIssuesSeq) return data;
+      store.setState({
+        otherIssues: data,
+        otherIssuesLoading: false,
+        otherIssuesError: null,
+      });
+      return data;
+    } catch (err) {
+      if (seq !== otherIssuesSeq) return null;
+      const msg = err instanceof Error ? err.message : String(err);
+      store.setState({
+        otherIssuesLoading: false,
+        otherIssuesError: msg,
+      });
+      return null;
+    } finally {
+      if (seq === otherIssuesSeq) {
+        inflightOtherIssues = null;
+      }
+    }
+  })();
+  inflightOtherIssues = req;
+  return req;
+}
+
 const viewHandlers = {
   getState: () => store.getState(),
-  onOpenJob: (jobId, tab = 'overview') => store.openJob(jobId, tab),
+  onOpenJob: (jobId, tab = 'overview') => {
+    store.openJob(jobId, tab);
+    if (!(store.getState().jobs || []).some((j) => j.id === jobId)) {
+      refreshNow();
+    }
+  },
   onClose: () => store.closeJob(),
   onTabChange: (tab) => store.setInspectorTab(tab),
   onSelectFile: (file) => store.setInspectorFile(file),
@@ -206,6 +294,14 @@ const viewHandlers = {
   },
   onRefresh: () => refreshNow(),
   onAnnounce: (msg, urgency) => announce(msg, urgency),
+  onLoadBacklog: (refresh = false) => loadBacklog(refresh),
+  onLoadOtherIssues: (refresh = false) => loadOtherIssues(refresh),
+  onSetBacklogSubTab: (subTab) => store.setBacklogSubTab(subTab),
+  onOtherIssuesQueryChange: (query) => store.setOtherIssuesQuery(query),
+  onUpdateBoardItem: (issue, patch) => updateBoardItem(issue, patch),
+  onRollSprints: () => rollSprints(),
+  onCreateIssue: (title, body) => createIssue(title, body),
+  onEnqueueIssue: (issue) => enqueueIssue(issue),
 };
 
 function renderAll(state) {
@@ -414,6 +510,7 @@ function bindGlobalEvents() {
 async function bootstrap() {
   initColorSchemeSync();
   bindGlobalEvents();
+  routeRenderers.set('backlog', renderBacklogView);
   store.subscribe((state) => renderAll(state));
   renderAll(store.getState());
 
